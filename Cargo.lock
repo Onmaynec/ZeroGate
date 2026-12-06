@@ -115,6 +115,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+
+[[package]]
 name = "serde"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -258,36 +264,54 @@ dependencies = [
 
 [[package]]
 name = "zerogate-cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "serde",
  "serde_json",
  "zerogate-core",
  "zerogate-platform",
+ "zerogate-strategy",
  "zerogate-windivert",
 ]
 
 [[package]]
 name = "zerogate-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "serde",
  "toml",
  "zerogate-packet",
  "zerogate-platform",
+ "zerogate-protocol",
 ]
 
 [[package]]
 name = "zerogate-packet"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 
 [[package]]
 name = "zerogate-platform"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
+
+[[package]]
+name = "zerogate-protocol"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "zerogate-packet",
+]
+
+[[package]]
+name = "zerogate-strategy"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "semver",
+ "serde",
+ "toml",
+]
 
 [[package]]
 name = "zerogate-windivert"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sha2",
  "zerogate-core",

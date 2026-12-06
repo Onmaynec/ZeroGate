@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     path::Path,
     time::{Duration, Instant},
@@ -25,64 +25,23 @@ impl From<RunMode> for Mode {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
     Tcp,
     Udp,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
-    pub schema_version: u32,
+pub struct ScopeTarget {
     pub target: IpAddr,
     pub port: u16,
     pub transport: Transport,
-    pub mode: RunMode,
-    pub seconds: u32,
-    pub max_flows: usize,
-    pub flow_timeout_seconds: u32,
 }
-impl Config {
-    pub fn new(
-        target: IpAddr,
-        port: u16,
-        transport: Transport,
-        mode: RunMode,
-        seconds: u32,
-    ) -> Self {
-        Self {
-            schema_version: 1,
-            target,
-            port,
-            transport,
-            mode,
-            seconds,
-            max_flows: 1024,
-            flow_timeout_seconds: 60,
-        }
-    }
-    pub fn load(path: &Path) -> Result<Self, String> {
-        use std::io::Read;
-        let file = std::fs::File::open(path)
-            .map_err(|e| format!("Не удалось открыть конфигурацию: {e}"))?;
-        let mut bytes = Vec::new();
-        file.take(65_537)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Ошибка чтения конфигурации: {e}"))?;
-        if bytes.len() > 65_536 {
-            return Err("Конфигурация больше 64 КиБ".into());
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| "Конфигурация должна быть UTF-8")?;
-        let config: Self = toml::from_str(text).map_err(|e| format!("Ошибка TOML: {e}"))?;
-        config.validate()?;
-        Ok(config)
-    }
-    pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version != 1 {
-            return Err("Неподдерживаемая версия конфигурации".into());
-        }
+
+impl ScopeTarget {
+    fn validate(&self) -> Result<(), String> {
         let special = match self.target {
             IpAddr::V4(a) => {
                 a.is_unspecified()
@@ -105,6 +64,97 @@ impl Config {
         if self.port == 0 {
             return Err("Порт должен быть в диапазоне 1–65535".into());
         }
+        Ok(())
+    }
+    fn matches(self, key: FlowKey) -> bool {
+        self.target == key.destination
+            && self.port == key.destination_port
+            && matches!(
+                (self.transport, key.transport),
+                (Transport::Tcp, zerogate_packet::Transport::Tcp)
+                    | (Transport::Udp, zerogate_packet::Transport::Udp)
+            )
+    }
+    fn clause(self) -> String {
+        let (family, field) = match self.target {
+            IpAddr::V4(_) => ("ip", "ip.DstAddr"),
+            IpAddr::V6(_) => ("ipv6", "ipv6.DstAddr"),
+        };
+        let (proto, port) = match self.transport {
+            Transport::Tcp => ("tcp", "tcp.DstPort"),
+            Transport::Udp => ("udp", "udp.DstPort"),
+        };
+        format!(
+            "{family} and {proto} and {field} == {} and {port} == {}",
+            self.target, self.port
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub schema_version: u32,
+    pub target: IpAddr,
+    pub port: u16,
+    pub transport: Transport,
+    pub mode: RunMode,
+    pub seconds: u32,
+    pub max_flows: usize,
+    pub flow_timeout_seconds: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_targets: Vec<ScopeTarget>,
+}
+impl Config {
+    pub fn new(
+        target: IpAddr,
+        port: u16,
+        transport: Transport,
+        mode: RunMode,
+        seconds: u32,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            target,
+            port,
+            transport,
+            mode,
+            seconds,
+            max_flows: 1024,
+            flow_timeout_seconds: 60,
+            additional_targets: Vec::new(),
+        }
+    }
+    pub fn load(path: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("Не удалось открыть конфигурацию: {e}"))?;
+        let mut bytes = Vec::new();
+        file.take(65_537)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Ошибка чтения конфигурации: {e}"))?;
+        if bytes.len() > 65_536 {
+            return Err("Конфигурация больше 64 КиБ".into());
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| "Конфигурация должна быть UTF-8")?;
+        let config: Self = toml::from_str(text).map_err(|e| format!("Ошибка TOML: {e}"))?;
+        config.validate()?;
+        Ok(config)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != 1 {
+            return Err("Неподдерживаемая версия конфигурации".into());
+        }
+        if self.additional_targets.len() >= 16 {
+            return Err("Не более 16 целей".into());
+        }
+        let mut seen = HashSet::new();
+        for target in self.targets() {
+            target.validate()?;
+            if !seen.insert(target) {
+                return Err("Повтор сетевой цели".into());
+            }
+        }
         if !(1..=3600).contains(&self.seconds) {
             return Err("Время работы: 1–3600 секунд".into());
         }
@@ -116,18 +166,33 @@ impl Config {
         }
         Ok(())
     }
-    /// Фильтр формируется только из типизированных значений; произвольные выражения запрещены.
+    pub fn targets(&self) -> impl Iterator<Item = ScopeTarget> + '_ {
+        std::iter::once(ScopeTarget {
+            target: self.target,
+            port: self.port,
+            transport: self.transport,
+        })
+        .chain(self.additional_targets.iter().copied())
+    }
+    pub fn matches_flow(&self, key: FlowKey) -> bool {
+        self.targets().any(|t| t.matches(key))
+    }
+    /// Каждая цель — неделимая тройка IP, порт и транспорт.
     pub fn filter(&self) -> Result<String, String> {
         self.validate()?;
-        let (family, field) = match self.target {
-            IpAddr::V4(_) => ("ip", "ip.DstAddr"),
-            IpAddr::V6(_) => ("ipv6", "ipv6.DstAddr"),
-        };
-        let (proto, port) = match self.transport {
-            Transport::Tcp => ("tcp", "tcp.DstPort"),
-            Transport::Udp => ("udp", "udp.DstPort"),
-        };
-        Ok(format!("outbound and !loopback and !impostor and {family} and {proto} and {field} == {} and {port} == {}",self.target,self.port))
+        let prefix = "outbound and !loopback and !impostor and ";
+        if self.additional_targets.is_empty() {
+            return Ok(format!(
+                "{prefix}{}",
+                self.targets().next().unwrap().clause()
+            ));
+        }
+        let clauses = self
+            .targets()
+            .map(|t| format!("({})", t.clause()))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        Ok(format!("{prefix}({clauses})"))
     }
 }
 
@@ -179,6 +244,59 @@ impl FlowTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    #[default]
+    BackendEnded,
+    UserRequest,
+    DurationElapsed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ProtocolStats {
+    pub empty: u64,
+    pub http_requests: u64,
+    pub http_host_present: u64,
+    pub tls_client_hellos: u64,
+    pub tls_sni_present: u64,
+    pub tls_ech_present: u64,
+    pub quic_candidates: u64,
+    pub incomplete: u64,
+    pub malformed: u64,
+    pub unknown: u64,
+}
+impl ProtocolStats {
+    fn record(&mut self, o: zerogate_protocol::Observation) {
+        use zerogate_protocol::Observation::*;
+        fn inc(n: &mut u64) {
+            *n = n.saturating_add(1);
+        }
+        match o {
+            Empty => inc(&mut self.empty),
+            HttpRequest { host } => {
+                inc(&mut self.http_requests);
+                if host {
+                    inc(&mut self.http_host_present);
+                }
+            }
+            TlsClientHello { sni, ech } => {
+                inc(&mut self.tls_client_hellos);
+                if sni {
+                    inc(&mut self.tls_sni_present);
+                }
+                if ech {
+                    inc(&mut self.tls_ech_present);
+                }
+            }
+            QuicLongHeader => inc(&mut self.quic_candidates),
+            Incomplete => inc(&mut self.incomplete),
+            Malformed => inc(&mut self.malformed),
+            Unknown => inc(&mut self.unknown),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Stats {
     pub packets: u64,
@@ -188,6 +306,10 @@ pub struct Stats {
     pub unparsed: u64,
     pub flow_limit_hits: u64,
     pub active_flows: usize,
+    pub out_of_scope: u64,
+    pub protocols: ProtocolStats,
+    pub stop_reason: StopReason,
+    pub drain_packets: u64,
 }
 
 /// Прозрачная передача выполняется ДО разбора: ошибка парсера не уничтожает пакет.
@@ -207,18 +329,33 @@ pub fn pump<B: PacketBackend>(
         started,
     );
     let mut stats = Stats::default();
-    let mut draining = false;
+    let mut drain_started: Option<Instant> = None;
     let result = (|| {
         loop {
-            if !draining && (stop() || started.elapsed() >= duration) {
-                backend.stop_receiving()?;
-                draining = true;
+            if drain_started.is_none() {
+                let reason = if stop() {
+                    Some(StopReason::UserRequest)
+                } else if started.elapsed() >= duration {
+                    Some(StopReason::DurationElapsed)
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    backend.stop_receiving()?;
+                    stats.stop_reason = reason;
+                    drain_started = Some(Instant::now());
+                }
+            }
+            if drain_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
+                return Err(BackendError(
+                    "Превышено время завершения очереди backend".into(),
+                ));
             }
             match backend.receive(&mut buffer)? {
                 Received::End => break,
                 Received::Timeout => {
                     flows.prune(Instant::now());
-                    if draining {
+                    if drain_started.is_some() {
                         return Err(BackendError(
                             "Backend не завершил приём после остановки".into(),
                         ));
@@ -233,11 +370,26 @@ pub fn pump<B: PacketBackend>(
                         backend.forward(packet)?;
                         stats.forwarded = stats.forwarded.saturating_add(1);
                     }
+                    if drain_started.is_some() {
+                        stats.drain_packets = stats.drain_packets.saturating_add(1);
+                        if stats.drain_packets > 1024 {
+                            return Err(BackendError(
+                                "Превышен лимит завершения очереди backend".into(),
+                            ));
+                        }
+                    }
                     stats.packets = stats.packets.saturating_add(1);
                     stats.bytes = stats.bytes.saturating_add(len as u64);
                     match parse(packet) {
                         Ok(info) => {
                             stats.parsed = stats.parsed.saturating_add(1);
+                            if !config.matches_flow(info.flow) {
+                                stats.out_of_scope = stats.out_of_scope.saturating_add(1);
+                                continue;
+                            }
+                            stats
+                                .protocols
+                                .record(zerogate_protocol::inspect(&info, packet));
                             if !flows.record(info.flow, info.finished, Instant::now()) {
                                 stats.flow_limit_hits = stats.flow_limit_hits.saturating_add(1);
                             }
@@ -307,6 +459,91 @@ mod tests {
         assert_eq!(c.filter().unwrap(),"outbound and !loopback and !impostor and ip and tcp and ip.DstAddr == 192.0.2.1 and tcp.DstPort == 443");
     }
     #[test]
+    fn exact_multi_target_filter_and_no_cross_product() {
+        let mut c = config(RunMode::Observe);
+        c.additional_targets.push(ScopeTarget {
+            target: "2001:db8::1".parse().unwrap(),
+            port: 53,
+            transport: Transport::Udp,
+        });
+        assert_eq!(c.filter().unwrap(), "outbound and !loopback and !impostor and ((ip and tcp and ip.DstAddr == 192.0.2.1 and tcp.DstPort == 443) or (ipv6 and udp and ipv6.DstAddr == 2001:db8::1 and udp.DstPort == 53))");
+        let flow = FlowKey {
+            source: "192.0.2.2".parse().unwrap(),
+            destination: c.target,
+            source_port: 1000,
+            destination_port: 443,
+            transport: PTransport::Tcp,
+        };
+        assert!(c.matches_flow(flow));
+        assert!(!c.matches_flow(FlowKey {
+            destination_port: 53,
+            ..flow
+        }));
+        assert!(!c.matches_flow(FlowKey {
+            transport: PTransport::Udp,
+            ..flow
+        }));
+        assert!(c.matches_flow(FlowKey {
+            destination: "2001:db8::1".parse().unwrap(),
+            destination_port: 53,
+            transport: PTransport::Udp,
+            ..flow
+        }));
+    }
+    #[test]
+    fn scope_rejects_duplicate_and_limit() {
+        let mut c = config(RunMode::Observe);
+        let duplicate = c.targets().next().unwrap();
+        c.additional_targets.push(duplicate);
+        assert!(c.validate().is_err());
+        c.additional_targets = (1..=16)
+            .map(|p| ScopeTarget {
+                target: c.target,
+                port: p,
+                transport: Transport::Tcp,
+            })
+            .collect();
+        assert!(c.validate().is_err());
+    }
+    fn http_packet(port: u16) -> Vec<u8> {
+        let body = b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n";
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&((40 + body.len()) as u16).to_be_bytes());
+        p[9] = 6;
+        p[12..16].copy_from_slice(&[192, 0, 2, 2]);
+        p[16..20].copy_from_slice(&[192, 0, 2, 1]);
+        p[20..22].copy_from_slice(&1234u16.to_be_bytes());
+        p[22..24].copy_from_slice(&port.to_be_bytes());
+        p[32] = 0x50;
+        p.extend(body);
+        p
+    }
+    #[test]
+    fn protocol_metrics_only_inside_scope() {
+        let mut m = fake();
+        m.input = VecDeque::from([http_packet(443), http_packet(80)]);
+        let original = m.input.clone();
+        let stats = pump(&mut m, &config(RunMode::Passthrough), || false).unwrap();
+        assert_eq!(stats.forwarded, 2);
+        assert_eq!(m.sent, Vec::from(original));
+        assert_eq!(stats.parsed, 2);
+        assert_eq!(stats.out_of_scope, 1);
+        assert_eq!(stats.protocols.http_requests, 1);
+        assert_eq!(stats.protocols.http_host_present, 1);
+        assert_eq!(stats.active_flows, 1);
+        assert_eq!(stats.stop_reason, StopReason::BackendEnded);
+    }
+    #[test]
+    fn drain_limit_stops_overactive_backend() {
+        let mut m = fake();
+        m.input = std::iter::repeat_n(vec![0xff], 1026).collect();
+        let err = pump(&mut m, &config(RunMode::Passthrough), || true).unwrap_err();
+        assert!(err.0.contains("лимит"));
+        assert!(m.stopped);
+        assert_eq!(m.sent.len(), 1025);
+    }
+    #[test]
     fn ipv6_filter() {
         let c = Config::new(
             "2001:db8::1".parse().unwrap(),
@@ -358,6 +595,8 @@ mod tests {
         let s = pump(&mut m, &config(RunMode::Passthrough), || true).unwrap();
         assert!(m.stopped);
         assert_eq!(s.forwarded, 2);
+        assert_eq!(s.stop_reason, StopReason::UserRequest);
+        assert_eq!(s.drain_packets, 2);
     }
     #[test]
     fn forwarding_error_stops() {

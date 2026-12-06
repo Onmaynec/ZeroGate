@@ -40,3 +40,36 @@ fn help_describes_limitations() {
         String::from_utf8_lossy(&x.stdout).contains("Обход DPI в этой версии ещё не реализован")
     );
 }
+#[test]
+fn zgs_validates_without_driver() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/strategies/baseline.direct.toml");
+    let x = command()
+        .args(["strategy", "validate", "--strategy"])
+        .arg(path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["valid"], true);
+    assert_eq!(v["strategy"]["id"], "baseline.direct");
+}
+#[test]
+fn multi_target_plan_is_offline() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+    let x = command()
+        .args(["config", "plan", "--config"])
+        .arg(root.join("multi-target.toml"))
+        .arg("--strategy")
+        .arg(root.join("strategies/baseline.direct.toml"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["driver_loaded"], false);
+    assert_eq!(v["targets"].as_array().unwrap().len(), 3);
+    assert_eq!(v["operation"], "direct");
+    assert!(v["filter"].as_str().unwrap().contains(" or "));
+}

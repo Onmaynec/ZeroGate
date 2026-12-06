@@ -1,0 +1,19 @@
+# Только документационные адреса; замените их адресами своего тестового стенда.
+schema_version = 1
+target = "192.0.2.1"
+port = 443
+transport = "tcp"
+mode = "observe"
+seconds = 30
+max_flows = 1024
+flow_timeout_seconds = 60
+
+[[additional_targets]]
+target = "2001:db8::1"
+port = 443
+transport = "udp"
+
+[[additional_targets]]
+target = "198.51.100.2"
+port = 80
+transport = "tcp"

@@ -12,3 +12,4 @@ zerogate-packet.workspace = true
 zerogate-platform.workspace = true
 serde.workspace = true
 toml.workspace = true
+zerogate-protocol.workspace = true

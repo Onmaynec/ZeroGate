@@ -38,7 +38,12 @@ jobs:
           New-Item -ItemType Directory -Path dist/ZeroGate/scripts,dist/ZeroGate/profiles -Force | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/zerogate.exe,README.md,LICENSE,THIRD_PARTY_NOTICES.md,CHANGELOG.md -Destination dist/ZeroGate
           Copy-Item scripts/prepare-driver.ps1 -Destination dist/ZeroGate/scripts
-          Copy-Item profiles/example.toml -Destination dist/ZeroGate/profiles
+          Copy-Item profiles/* -Recurse -Destination dist/ZeroGate/profiles
+          Copy-Item docs -Recurse -Destination dist/ZeroGate
+          & ./dist/ZeroGate/zerogate.exe strategy validate --strategy dist/ZeroGate/profiles/strategies/baseline.direct.toml --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./dist/ZeroGate/zerogate.exe config plan --config dist/ZeroGate/profiles/multi-target.toml --strategy dist/ZeroGate/profiles/strategies/baseline.direct.toml --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $Zip = "dist/ZeroGate-$Version-windows-x64.zip"
           Compress-Archive -Path dist/ZeroGate/* -DestinationPath $Zip
           (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLower() + '  ' + (Split-Path $Zip -Leaf) | Set-Content -Encoding ascii "$Zip.sha256"

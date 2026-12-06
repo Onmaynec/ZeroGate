@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, env, path::PathBuf, process::ExitCode};
 use zerogate_core::{Config, RunMode, Transport};
+use zerogate_strategy::{Protocol, Strategy};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HELP: &str = r#"ZeroGate — Network Foundation
 
@@ -11,10 +12,12 @@ const HELP: &str = r#"ZeroGate — Network Foundation
   zerogate doctor [--driver-dir ПУТЬ] [--json]
   zerogate status [--json]
   zerogate config validate --config ФАЙЛ [--json]
+  zerogate config plan --config ФАЙЛ [--strategy ФАЙЛ] [--json]
+  zerogate strategy validate --strategy ФАЙЛ [--json]
   zerogate run --target IP --port ПОРТ [--transport tcp|udp]
                [--mode observe|passthrough] [--seconds 1..3600]
-               [--driver-dir ПУТЬ] [--json]
-  zerogate run --config ФАЙЛ [--driver-dir ПУТЬ] [--json]
+               [--strategy ФАЙЛ] [--driver-dir ПУТЬ] [--json]
+  zerogate run --config ФАЙЛ [--strategy ФАЙЛ] [--driver-dir ПУТЬ] [--json]
 
 Режим observe только наблюдает. Passthrough перехватывает и возвращает
 байты без изменения. Обход DPI в этой версии ещё не реализован.
@@ -124,6 +127,33 @@ impl Options {
         Ok(config)
     }
 }
+fn load_strategy(path: &str) -> Result<Strategy, CliError> {
+    let strategy = Strategy::load(&PathBuf::from(path)).map_err(|e| CliError::new(3, e))?;
+    strategy
+        .check_engine(VERSION)
+        .map_err(|e| CliError::new(3, e))?;
+    Ok(strategy)
+}
+fn selected_strategy(
+    o: &Options,
+    config: &Config,
+    live: bool,
+) -> Result<Option<Strategy>, CliError> {
+    let Some(path) = o.get("--strategy") else {
+        return Ok(None);
+    };
+    let strategy = load_strategy(path)?;
+    strategy
+        .check_scope(
+            config.targets().map(|t| match t.transport {
+                Transport::Tcp => Protocol::Tcp,
+                Transport::Udp => Protocol::Udp,
+            }),
+            live,
+        )
+        .map_err(|e| CliError::new(3, e))?;
+    Ok(Some(strategy))
+}
 fn emit(machine: bool, value: Value, human: impl FnOnce()) {
     if machine {
         println!("{value}");
@@ -195,6 +225,37 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             );
             Ok(0)
         }
+        "strategy" if args.get(1).map(String::as_str) == Some("validate") => {
+            let o = Options::parse(&args[2..], &["--strategy"])?;
+            let strategy = load_strategy(o.required("--strategy")?)?;
+            emit(
+                o.json,
+                json!({"schema_version":1,"valid":true,"engine_version":VERSION,"strategy":strategy}),
+                || {
+                    println!(
+                        "ZGS {} {}: совместима с ядром {}",
+                        strategy.id, strategy.version, VERSION
+                    )
+                },
+            );
+            Ok(0)
+        }
+        "config" if args.get(1).map(String::as_str) == Some("plan") => {
+            let o = Options::parse(&args[2..], &["--config", "--strategy"])?;
+            let c = Config::load(&PathBuf::from(o.required("--config")?))
+                .map_err(|e| CliError::new(3, e))?;
+            let strategy = selected_strategy(&o, &c, false)?;
+            let filter = c.filter().map_err(|e| CliError::new(3, e))?;
+            let targets = c.targets().collect::<Vec<_>>();
+            emit(
+                o.json,
+                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":"direct","driver_loaded":false}),
+                || {
+                    println!("План (без загрузки драйвера): {:?}, целей: {}\nФильтр: {filter}\nОперация: direct",c.mode,targets.len());
+                },
+            );
+            Ok(0)
+        }
         "run" => {
             let o = Options::parse(
                 &args[1..],
@@ -206,9 +267,11 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                     "--mode",
                     "--seconds",
                     "--driver-dir",
+                    "--strategy",
                 ],
             )?;
             let c = o.config()?;
+            let strategy = selected_strategy(&o, &c, true)?;
             let dir = o.driver_dir()?;
             if !zerogate_windivert::supported() {
                 return Err(CliError::new(
@@ -219,16 +282,19 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             zerogate_windivert::verify_driver_dir(&dir)
                 .map_err(|e| CliError::new(5, e.to_string()))?;
             eprintln!(
-                "Запуск {:?}: {}:{}, {:?}; Ctrl+C для остановки.",
-                c.mode, c.target, c.port, c.transport
+                "Запуск {:?}: целей {}, ZGS {}; Ctrl+C для остановки.",
+                c.mode,
+                c.targets().count(),
+                strategy.as_ref().map_or("direct", |s| s.id.as_str())
             );
             let s =
                 zerogate_windivert::run(&c, &dir).map_err(|e| CliError::new(10, e.to_string()))?;
             emit(
                 o.json,
-                json!({"schema_version":1,"status":"stopped","stats":s}),
+                json!({"schema_version":1,"status":"stopped","strategy":strategy.as_ref().map(|s|&s.id),"stats":s}),
                 || {
-                    println!("Перехват остановлен. Пакеты: {}; байты: {}; отправлено: {}; разобрано: {}; не разобрано: {}; активные потоки: {}; лимит потоков: {}",s.packets,s.bytes,s.forwarded,s.parsed,s.unparsed,s.active_flows,s.flow_limit_hits)
+                    println!("Перехват остановлен. Пакеты: {}; байты: {}; отправлено: {}; разобрано: {}; не разобрано: {}; активные потоки: {}; лимит потоков: {}",s.packets,s.bytes,s.forwarded,s.parsed,s.unparsed,s.active_flows,s.flow_limit_hits);
+                    println!("HTTP: {}; TLS ClientHello: {}; кандидаты QUIC: {}; вне области: {}; остановка: {:?}",s.protocols.http_requests,s.protocols.tls_client_hellos,s.protocols.quic_candidates,s.out_of_scope,s.stop_reason);
                 },
             );
             Ok(0)

@@ -24,7 +24,15 @@ pub struct FlowKey {
 pub struct PacketInfo {
     pub flow: FlowKey,
     pub payload_len: usize,
+    pub payload_offset: usize,
     pub finished: bool,
+}
+
+impl PacketInfo {
+    /// Доступ только к проверенному диапазону полезной нагрузки, без копирования.
+    pub fn payload<'a>(&self, packet: &'a [u8]) -> Option<&'a [u8]> {
+        packet.get(self.payload_offset..self.payload_offset.checked_add(self.payload_len)?)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +69,7 @@ fn ipv4(data: &[u8]) -> Result<PacketInfo, ParseError> {
     }
     let source = IpAddr::V4(Ipv4Addr::new(fixed[12], fixed[13], fixed[14], fixed[15]));
     let destination = IpAddr::V4(Ipv4Addr::new(fixed[16], fixed[17], fixed[18], fixed[19]));
-    transport(source, destination, fixed[9], &data[header..])
+    transport(source, destination, fixed[9], header, &data[header..])
 }
 
 fn ipv6(data: &[u8]) -> Result<PacketInfo, ParseError> {
@@ -107,6 +115,7 @@ fn ipv6(data: &[u8]) -> Result<PacketInfo, ParseError> {
         IpAddr::V6(Ipv6Addr::from(src)),
         IpAddr::V6(Ipv6Addr::from(dst)),
         next,
+        offset,
         &data[offset..],
     )
 }
@@ -115,23 +124,29 @@ fn transport(
     source: IpAddr,
     destination: IpAddr,
     proto: u8,
+    offset: usize,
     data: &[u8],
 ) -> Result<PacketInfo, ParseError> {
-    let (transport, payload_len, finished) = match proto {
+    let (transport, header_len, payload_len, finished) = match proto {
         6 => {
             let fixed = data.get(..20).ok_or(ParseError::Truncated)?;
             let header = usize::from(fixed[12] >> 4) * 4;
             if header < 20 || header > data.len() {
                 return Err(ParseError::InvalidLength);
             }
-            (Transport::Tcp, data.len() - header, fixed[13] & 0x05 != 0)
+            (
+                Transport::Tcp,
+                header,
+                data.len() - header,
+                fixed[13] & 0x05 != 0,
+            )
         }
         17 => {
             let len = usize::from(u16be(data, 4)?);
             if len < 8 || len > data.len() {
                 return Err(ParseError::InvalidLength);
             }
-            (Transport::Udp, len - 8, false)
+            (Transport::Udp, 8, len - 8, false)
         }
         _ => return Err(ParseError::Unsupported),
     };
@@ -144,6 +159,7 @@ fn transport(
             transport,
         },
         payload_len,
+        payload_offset: offset + header_len,
         finished,
     })
 }

@@ -6,7 +6,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Статус-alpha-orange)
-![Version](https://img.shields.io/badge/Версия-0.1.0--alpha.1-blue)
+![Version](https://img.shields.io/badge/Версия-0.1.0--alpha.2-blue)
 
 ZeroGate — открытый проект на Rust для локальной избирательной обработки сетевого трафика. Основной сценарий — прямое подключение без обязательной VPN-подписки. Альтернативные маршруты через доверенные прокси являются дополнительной функцией.
 
@@ -25,6 +25,7 @@ ZeroGate — открытый проект на Rust для локальной �
 - [Техническое задание](docs/TECHNICAL_SPEC.md) — архитектура, требования, критерии приёмки и план развития.
 - [Фундамент сетевого ядра](docs/architecture/FOUNDATION.md) — устройство текущей сборки и границы поддержки.
 - [Проверки v0.1.0](docs/TEST_PLAN.md) — план испытаний и критерии выпуска.
+- [Формат ZGS v1](docs/ZGS.md) — локальные стратегии и проверка совместимости.
 - [История изменений](CHANGELOG.md).
 
 ## Дорожная карта
@@ -44,7 +45,7 @@ ZeroGate — открытый проект на Rust для локальной �
 
 ## Текущее состояние
 
-Разрабатывается **v0.1.0-alpha.1 — Network Foundation**. Реализованы базовые парсеры, Flow Tracker, CLI, строгая конфигурация TOML и адаптер WinDivert для Windows x64. Режимы Observe и Passthrough не обходят DPI. Живой перехват пока не подтверждён испытаниями на целевой ОС.
+Разрабатывается **v0.1.0-alpha.2 — Network Foundation**. Реализованы базовые парсеры, Flow Tracker, CLI, строгая конфигурация TOML (до 16 IP/порт/транспорт целей), адаптер WinDivert для Windows x64, ограниченная диагностика HTTP/TLS/QUIC и загрузчик ZGS v1 с единственной операцией direct. Режимы Observe и Passthrough не обходят DPI. Живой перехват пока не подтверждён испытаниями на целевой ОС.
 
 ### Сборка и безопасная проверка
 
@@ -55,6 +56,8 @@ cargo test --workspace --all-targets --locked
 cargo build --release --locked --target x86_64-pc-windows-msvc
 .\target\x86_64-pc-windows-msvc\release\zerogate.exe --help
 .\target\x86_64-pc-windows-msvc\release\zerogate.exe config validate --config profiles/example.toml --json
+.\target\x86_64-pc-windows-msvc\release\zerogate.exe strategy validate --strategy profiles/strategies/baseline.direct.toml --json
+.\target\x86_64-pc-windows-msvc\release\zerogate.exe config plan --config profiles/multi-target.toml --strategy profiles/strategies/baseline.direct.toml --json
 ```
 
 В portable-архиве находится `zerogate.exe`. Для подготовки официального драйвера используйте PowerShell из каталога архива:
@@ -64,7 +67,7 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 .\zerogate.exe doctor --json
 ```
 
-Команды `doctor` и `config validate` не запускают драйвер. Живые режимы требуют администратора, доверенного каталога и явно выбранного IP/порта собственного тестового сервера. По умолчанию используется режим Observe и время 30 секунд. Подробности: `zerogate run --help`.
+Команды `doctor`, `config validate`, `config plan` и `strategy validate` не запускают драйвер. План показывает точный фильтр и проверяет совместимость ZGS с целями. Пример использует зарезервированные адреса документации, а не адреса коммерческих сервисов. Живые режимы требуют администратора, доверенного каталога и явно выбранного IP/порта собственного тестового сервера. По умолчанию используется режим Observe и время 30 секунд. Подробности: `zerogate run --help`.
 
 ## Лицензия
 
