@@ -5,7 +5,8 @@
 ![Rust](https://img.shields.io/badge/Rust-сетевое%20ядро-orange)
 ![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
-![Status](https://img.shields.io/badge/Статус-проектирование-lightgrey)
+![Status](https://img.shields.io/badge/Статус-alpha-orange)
+![Version](https://img.shields.io/badge/Версия-0.1.0--alpha.1-blue)
 
 ZeroGate — открытый проект на Rust для локальной избирательной обработки сетевого трафика. Основной сценарий — прямое подключение без обязательной VPN-подписки. Альтернативные маршруты через доверенные прокси являются дополнительной функцией.
 
@@ -22,6 +23,9 @@ ZeroGate — открытый проект на Rust для локальной �
 ## Документация
 
 - [Техническое задание](docs/TECHNICAL_SPEC.md) — архитектура, требования, критерии приёмки и план развития.
+- [Фундамент сетевого ядра](docs/architecture/FOUNDATION.md) — устройство текущей сборки и границы поддержки.
+- [Проверки v0.1.0](docs/TEST_PLAN.md) — план испытаний и критерии выпуска.
+- [История изменений](CHANGELOG.md).
 
 ## Дорожная карта
 
@@ -40,8 +44,28 @@ ZeroGate — открытый проект на Rust для локальной �
 
 ## Текущее состояние
 
-Архитектура согласована. Разработка v0.1.0 ещё не начата. Результаты реальных сетевых испытаний отсутствуют; доступность конкретных сервисов не гарантируется.
+Разрабатывается **v0.1.0-alpha.1 — Network Foundation**. Реализованы базовые парсеры, Flow Tracker, CLI, строгая конфигурация TOML и адаптер WinDivert для Windows x64. Режимы Observe и Passthrough не обходят DPI. Живой перехват пока не подтверждён испытаниями на целевой ОС.
+
+### Сборка и безопасная проверка
+
+Требуется Rust 1.85.1 (rustup установит закреплённый toolchain).
+
+```powershell
+cargo test --workspace --all-targets --locked
+cargo build --release --locked --target x86_64-pc-windows-msvc
+.\target\x86_64-pc-windows-msvc\release\zerogate.exe --help
+.\target\x86_64-pc-windows-msvc\release\zerogate.exe config validate --config profiles/example.toml --json
+```
+
+В portable-архиве находится `zerogate.exe`. Для подготовки официального драйвера используйте PowerShell из каталога архива:
+
+```powershell
+.\scripts\prepare-driver.ps1
+.\zerogate.exe doctor --json
+```
+
+Команды `doctor` и `config validate` не запускают драйвер. Живые режимы требуют администратора, доверенного каталога и явно выбранного IP/порта собственного тестового сервера. По умолчанию используется режим Observe и время 30 секунд. Подробности: `zerogate run --help`.
 
 ## Лицензия
 
-Собственный исходный код ZeroGate распространяется по лицензии [MIT](LICENSE). Условия распространения сторонних зависимостей учитываются отдельно.
+Собственный исходный код ZeroGate распространяется по лицензии [MIT](LICENSE). Условия распространения сторонних зависимостей учитываются отдельно: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

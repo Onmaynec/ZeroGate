@@ -1,0 +1,51 @@
+name: Проверки ZeroGate
+on:
+  push:
+    branches: [main, develop, 'feature/**', 'fix/**', 'release/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --all-targets --locked
+  package-windows:
+    needs: test
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Проверка официальных файлов WinDivert без запуска драйвера
+        shell: pwsh
+        run: |
+          ./scripts/prepare-driver.ps1 -Destination "$env:RUNNER_TEMP\ZeroGateDriver"
+          ./target/x86_64-pc-windows-msvc/release/zerogate.exe doctor --driver-dir "$env:RUNNER_TEMP\ZeroGateDriver" --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Portable ZIP (без стороннего драйвера)
+        shell: pwsh
+        run: |
+          $Version = ((& ./target/x86_64-pc-windows-msvc/release/zerogate.exe --version) -replace '^ZeroGate ', '').Trim()
+          New-Item -ItemType Directory -Path dist/ZeroGate/scripts,dist/ZeroGate/profiles -Force | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/zerogate.exe,README.md,LICENSE,THIRD_PARTY_NOTICES.md,CHANGELOG.md -Destination dist/ZeroGate
+          Copy-Item scripts/prepare-driver.ps1 -Destination dist/ZeroGate/scripts
+          Copy-Item profiles/example.toml -Destination dist/ZeroGate/profiles
+          $Zip = "dist/ZeroGate-$Version-windows-x64.zip"
+          Compress-Archive -Path dist/ZeroGate/* -DestinationPath $Zip
+          (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLower() + '  ' + (Split-Path $Zip -Leaf) | Set-Content -Encoding ascii "$Zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZeroGate-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
