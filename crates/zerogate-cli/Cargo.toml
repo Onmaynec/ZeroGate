@@ -12,6 +12,7 @@ name = "zerogate"
 path = "src/main.rs"
 
 [dependencies]
+zerogate-lab.workspace = true
 zerogate-core.workspace = true
 zerogate-platform.workspace = true
 zerogate-windivert.workspace = true

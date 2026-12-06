@@ -104,6 +104,9 @@ pub struct Config {
     pub flow_timeout_seconds: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_targets: Vec<ScopeTarget>,
+    /// Диагностика начального TCP-префикса в оперативной памяти.
+    #[serde(default)]
+    pub tcp_reassembly: bool,
 }
 impl Config {
     pub fn new(
@@ -123,6 +126,7 @@ impl Config {
             max_flows: 1024,
             flow_timeout_seconds: 60,
             additional_targets: Vec::new(),
+            tcp_reassembly: false,
         }
     }
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -310,6 +314,7 @@ pub struct Stats {
     pub protocols: ProtocolStats,
     pub stop_reason: StopReason,
     pub drain_packets: u64,
+    pub reassembly: Option<zerogate_stream::StreamStats>,
 }
 
 /// Прозрачная передача выполняется ДО разбора: ошибка парсера не уничтожает пакет.
@@ -328,6 +333,13 @@ pub fn pump<B: PacketBackend>(
         Duration::from_secs(config.flow_timeout_seconds.into()),
         started,
     );
+    let mut streams = config.tcp_reassembly.then(|| {
+        zerogate_stream::StreamTable::new(
+            config.max_flows,
+            Duration::from_secs(config.flow_timeout_seconds.into()),
+            started,
+        )
+    });
     let mut stats = Stats::default();
     let mut drain_started: Option<Instant> = None;
     let result = (|| {
@@ -355,6 +367,9 @@ pub fn pump<B: PacketBackend>(
                 Received::End => break,
                 Received::Timeout => {
                     flows.prune(Instant::now());
+                    if let Some(streams) = streams.as_mut() {
+                        streams.prune(Instant::now());
+                    }
                     if drain_started.is_some() {
                         return Err(BackendError(
                             "Backend не завершил приём после остановки".into(),
@@ -390,6 +405,9 @@ pub fn pump<B: PacketBackend>(
                             stats
                                 .protocols
                                 .record(zerogate_protocol::inspect(&info, packet));
+                            if let Some(streams) = streams.as_mut() {
+                                streams.observe(&info, packet, Instant::now());
+                            }
                             if !flows.record(info.flow, info.finished, Instant::now()) {
                                 stats.flow_limit_hits = stats.flow_limit_hits.saturating_add(1);
                             }
@@ -407,6 +425,10 @@ pub fn pump<B: PacketBackend>(
     result?;
     flows.prune(Instant::now());
     stats.active_flows = flows.len();
+    if let Some(mut streams) = streams {
+        streams.prune(Instant::now());
+        stats.reassembly = Some(streams.stats());
+    }
     Ok(stats)
 }
 
@@ -533,6 +555,43 @@ mod tests {
         assert_eq!(stats.protocols.http_host_present, 1);
         assert_eq!(stats.active_flows, 1);
         assert_eq!(stats.stop_reason, StopReason::BackendEnded);
+    }
+    #[test]
+    fn reassembly_is_opt_in_and_does_not_change_forwarded_packets() {
+        fn fragment(port: u16, seq: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+            let mut p = http_packet(port);
+            p.truncate(40);
+            p[2..4].copy_from_slice(&((40 + data.len()) as u16).to_be_bytes());
+            p[24..28].copy_from_slice(&seq.to_be_bytes());
+            p[33] = flags;
+            p.extend(data);
+            p
+        }
+        let text = b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n";
+        let packets = vec![
+            fragment(443, 9, 2, b""),
+            fragment(443, 13, 16, &text[3..]),
+            fragment(443, 10, 16, &text[..3]),
+            fragment(80, 9, 2, b""),
+            fragment(80, 10, 16, text),
+        ];
+        for enabled in [false, true] {
+            let mut c = config(RunMode::Passthrough);
+            c.tcp_reassembly = enabled;
+            let mut m = fake();
+            m.input = VecDeque::from(packets.clone());
+            let s = pump(&mut m, &c, || false).unwrap();
+            assert_eq!(m.sent, packets);
+            assert_eq!(s.out_of_scope, 2);
+            assert_eq!(s.protocols.http_requests, 0);
+            if enabled {
+                let r = s.reassembly.unwrap();
+                assert_eq!(r.http_requests, 1);
+                assert_eq!(r.anchored, 1);
+            } else {
+                assert!(s.reassembly.is_none());
+            }
+        }
     }
     #[test]
     fn drain_limit_stops_overactive_backend() {

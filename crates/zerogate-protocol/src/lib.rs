@@ -18,10 +18,14 @@ pub fn inspect(info: &PacketInfo, packet: &[u8]) -> Observation {
     let Some(payload) = info.payload(packet) else {
         return Observation::Malformed;
     };
+    inspect_payload(info.flow.transport, payload)
+}
+/// Наблюдение над непрерывным префиксом или полезной нагрузкой одного пакета.
+pub fn inspect_payload(transport: Transport, payload: &[u8]) -> Observation {
     if payload.is_empty() {
         return Observation::Empty;
     }
-    match info.flow.transport {
+    match transport {
         Transport::Tcp if payload[0] == 22 => tls(payload),
         Transport::Tcp => http(payload),
         Transport::Udp => quic(payload),
@@ -169,7 +173,11 @@ fn http(data: &[u8]) -> Observation {
         b"TRACE ",
     ];
     if !METHODS.iter().any(|m| data.starts_with(m)) {
-        return Observation::Unknown;
+        return if METHODS.iter().any(|m| m.starts_with(data)) {
+            Observation::Incomplete
+        } else {
+            Observation::Unknown
+        };
     }
     let bounded = &data[..data.len().min(8192)];
     let Some(end) = bounded.windows(4).position(|w| w == b"\r\n\r\n") else {

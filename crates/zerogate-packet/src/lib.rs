@@ -21,11 +21,33 @@ pub struct FlowKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpInfo {
+    pub sequence: u32,
+    pub flags: u8,
+    pub header_offset: usize,
+}
+impl TcpInfo {
+    pub fn syn(self) -> bool {
+        self.flags & 0x02 != 0
+    }
+    pub fn rst(self) -> bool {
+        self.flags & 0x04 != 0
+    }
+    pub fn fin(self) -> bool {
+        self.flags & 0x01 != 0
+    }
+    pub fn data_sequence(self) -> u32 {
+        self.sequence.wrapping_add(u32::from(self.syn()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketInfo {
     pub flow: FlowKey,
     pub payload_len: usize,
     pub payload_offset: usize,
     pub finished: bool,
+    pub tcp: Option<TcpInfo>,
 }
 
 impl PacketInfo {
@@ -127,7 +149,7 @@ fn transport(
     offset: usize,
     data: &[u8],
 ) -> Result<PacketInfo, ParseError> {
-    let (transport, header_len, payload_len, finished) = match proto {
+    let (transport, header_len, payload_len, finished, tcp) = match proto {
         6 => {
             let fixed = data.get(..20).ok_or(ParseError::Truncated)?;
             let header = usize::from(fixed[12] >> 4) * 4;
@@ -139,6 +161,11 @@ fn transport(
                 header,
                 data.len() - header,
                 fixed[13] & 0x05 != 0,
+                Some(TcpInfo {
+                    sequence: u32::from_be_bytes(fixed[4..8].try_into().unwrap()),
+                    flags: fixed[13],
+                    header_offset: offset,
+                }),
             )
         }
         17 => {
@@ -146,7 +173,7 @@ fn transport(
             if len < 8 || len > data.len() {
                 return Err(ParseError::InvalidLength);
             }
-            (Transport::Udp, 8, len - 8, false)
+            (Transport::Udp, 8, len - 8, false, None)
         }
         _ => return Err(ParseError::Unsupported),
     };
@@ -161,6 +188,7 @@ fn transport(
         payload_len,
         payload_offset: offset + header_len,
         finished,
+        tcp,
     })
 }
 

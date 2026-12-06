@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, process::ExitCode};
 use zerogate_core::{Config, RunMode, Transport};
 use zerogate_strategy::{Protocol, Strategy};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = r#"ZeroGate — Network Foundation
+const HELP: &str = r#"ZeroGate — Anti-DPI Core (alpha)
 
 Использование:
   zerogate --version
@@ -14,13 +14,15 @@ const HELP: &str = r#"ZeroGate — Network Foundation
   zerogate config validate --config ФАЙЛ [--json]
   zerogate config plan --config ФАЙЛ [--strategy ФАЙЛ] [--json]
   zerogate strategy validate --strategy ФАЙЛ [--json]
+  zerogate lab run --strategy ФАЙЛ [--scenario tcp4|tcp6|tls4|tls6] [--json]
   zerogate run --target IP --port ПОРТ [--transport tcp|udp]
                [--mode observe|passthrough] [--seconds 1..3600]
                [--strategy ФАЙЛ] [--driver-dir ПУТЬ] [--json]
   zerogate run --config ФАЙЛ [--strategy ФАЙЛ] [--driver-dir ПУТЬ] [--json]
 
 Режим observe только наблюдает. Passthrough перехватывает и возвращает
-байты без изменения. Обход DPI в этой версии ещё не реализован.
+байты без изменения. Обход DPI в этой версии ещё не реализован в живом режиме.
+Экспериментальная tcp_split работает только на синтетических пакетах в lab run.
 Укажите IP и порт собственного тестового сервера. Для живого запуска нужны
 Windows x64, проверенные файлы WinDivert 2.2.2 и права администратора.
 Остановка: Ctrl+C или истечение заданного времени (по умолчанию 30 с).
@@ -230,7 +232,7 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let strategy = load_strategy(o.required("--strategy")?)?;
             emit(
                 o.json,
-                json!({"schema_version":1,"valid":true,"engine_version":VERSION,"strategy":strategy}),
+                json!({"schema_version":1,"valid":true,"engine_version":VERSION,"strategy":strategy,"live_allowed":strategy.live_allowed()}),
                 || {
                     println!(
                         "ZGS {} {}: совместима с ядром {}",
@@ -247,14 +249,27 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let strategy = selected_strategy(&o, &c, false)?;
             let filter = c.filter().map_err(|e| CliError::new(3, e))?;
             let targets = c.targets().collect::<Vec<_>>();
+            let operation = strategy.as_ref().map_or("direct", |s| s.operation_name());
+            let live_allowed = strategy.as_ref().is_none_or(|s| s.live_allowed());
             emit(
                 o.json,
-                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":"direct","driver_loaded":false}),
+                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"driver_loaded":false}),
                 || {
-                    println!("План (без загрузки драйвера): {:?}, целей: {}\nФильтр: {filter}\nОперация: direct",c.mode,targets.len());
+                    println!("План (без загрузки драйвера): {:?}, целей: {}\nФильтр: {filter}\nОперация: {operation}; живой режим разрешён схемой: {live_allowed}",c.mode,targets.len());
                 },
             );
             Ok(0)
+        }
+        "lab" if args.get(1).map(String::as_str) == Some("run") => {
+            let o = Options::parse(&args[2..], &["--strategy", "--scenario"])?;
+            let s = load_strategy(o.required("--strategy")?)?;
+            let sc = zerogate_lab::Scenario::from_name(o.get("--scenario").unwrap_or("tcp4"))
+                .map_err(|e| CliError::new(2, e))?;
+            let report = zerogate_lab::run(&s, sc).map_err(|e| CliError::new(3, e))?;
+            emit(o.json, json!(report), || {
+                println!("Автономная лаборатория: {:?}; операция {}; результат {:?}\nПакеты: {} -> {}; байты: {} -> {}\nКонтрольные суммы: {}; реконструкция: {}; обратный порядок: {}; проверка: {}",report.scenario,report.operation,report.outcome,report.input_packets,report.output_packets,report.input_payload_bytes,report.output_payload_bytes,report.checksums_valid,report.reassembly_in_order,report.reassembly_reversed_with_duplicate,report.passed);
+            });
+            Ok(if report.passed { 0 } else { 10 })
         }
         "run" => {
             let o = Options::parse(
@@ -295,6 +310,15 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 || {
                     println!("Перехват остановлен. Пакеты: {}; байты: {}; отправлено: {}; разобрано: {}; не разобрано: {}; активные потоки: {}; лимит потоков: {}",s.packets,s.bytes,s.forwarded,s.parsed,s.unparsed,s.active_flows,s.flow_limit_hits);
                     println!("HTTP: {}; TLS ClientHello: {}; кандидаты QUIC: {}; вне области: {}; остановка: {:?}",s.protocols.http_requests,s.protocols.tls_client_hellos,s.protocols.quic_candidates,s.out_of_scope,s.stop_reason);
+                    if let Some(r) = &s.reassembly {
+                        println!(
+                            "TCP-префиксы: HTTP {}; TLS {}; конфликты {}; лимит потоков {}",
+                            r.http_requests,
+                            r.tls_client_hellos,
+                            r.overlap_conflicts,
+                            r.capacity_hits
+                        );
+                    }
                 },
             );
             Ok(0)

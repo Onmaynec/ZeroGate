@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+zerogate-stream.workspace = true
 zerogate-packet.workspace = true
 zerogate-platform.workspace = true
 serde.workspace = true

@@ -264,11 +264,12 @@ dependencies = [
 
 [[package]]
 name = "zerogate-cli"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
  "zerogate-core",
+ "zerogate-lab",
  "zerogate-platform",
  "zerogate-strategy",
  "zerogate-windivert",
@@ -276,33 +277,54 @@ dependencies = [
 
 [[package]]
 name = "zerogate-core"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha.1"
 dependencies = [
  "serde",
  "toml",
  "zerogate-packet",
  "zerogate-platform",
  "zerogate-protocol",
+ "zerogate-stream",
+]
+
+[[package]]
+name = "zerogate-engine"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "serde",
+ "zerogate-packet",
+ "zerogate-strategy",
+]
+
+[[package]]
+name = "zerogate-lab"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "serde",
+ "zerogate-engine",
+ "zerogate-packet",
+ "zerogate-strategy",
+ "zerogate-stream",
 ]
 
 [[package]]
 name = "zerogate-packet"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha.1"
 
 [[package]]
 name = "zerogate-platform"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha.1"
 
 [[package]]
 name = "zerogate-protocol"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha.1"
 dependencies = [
  "zerogate-packet",
 ]
 
 [[package]]
 name = "zerogate-strategy"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha.1"
 dependencies = [
  "semver",
  "serde",
@@ -310,8 +332,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zerogate-stream"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "serde",
+ "zerogate-packet",
+ "zerogate-protocol",
+]
+
+[[package]]
 name = "zerogate-windivert"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha.1"
 dependencies = [
  "sha2",
  "zerogate-core",

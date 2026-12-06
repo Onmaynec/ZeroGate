@@ -22,6 +22,7 @@ pub enum Channel {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     Direct {},
+    TcpSplit { offset: u16 },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -83,8 +84,16 @@ impl Strategy {
         {
             return Err("ZGS: нужно указать уникальные tcp и/или udp".into());
         }
-        if self.operations != [Operation::Direct {}] {
-            return Err("ZGS v1 alpha: допустима одна операция direct".into());
+        match self.operations.as_slice() {
+            [Operation::Direct {}] => {}
+            [Operation::TcpSplit { offset }]
+                if (1..=1460).contains(offset)
+                    && self.channel == Channel::Experimental
+                    && self.protocols == [Protocol::Tcp] => {}
+            [Operation::TcpSplit { .. }] => {
+                return Err("tcp_split: experimental, только tcp, offset 1–1460".into())
+            }
+            _ => return Err("ZGS v1: требуется ровно одна операция".into()),
         }
         Ok(())
     }
@@ -97,12 +106,23 @@ impl Strategy {
         }
         Ok(())
     }
+    pub fn live_allowed(&self) -> bool {
+        self.channel == Channel::Stable && self.operations == [Operation::Direct {}]
+    }
+    pub fn operation_name(&self) -> &'static str {
+        match self.operations.as_slice() {
+            [Operation::Direct {}] => "direct",
+            [Operation::TcpSplit { .. }] => "tcp_split",
+            _ => "invalid",
+        }
+    }
     pub fn check_scope(
         &self,
         protocols: impl IntoIterator<Item = Protocol>,
         live: bool,
     ) -> Result<(), String> {
-        if live && self.channel != Channel::Stable {
+        self.validate()?;
+        if live && !self.live_allowed() {
             return Err("Экспериментальная ZGS не допускается к живому запуску".into());
         }
         if protocols.into_iter().any(|p| !self.protocols.contains(&p)) {
@@ -147,6 +167,21 @@ mod tests {
         let s = Strategy::parse(&BASE.replace("'stable'", "'experimental'")).unwrap();
         assert!(s.check_scope([Protocol::Tcp], false).is_ok());
         assert!(s.check_scope([Protocol::Tcp], true).is_err());
+    }
+    #[test]
+    fn split_experiment_only() {
+        let t = BASE
+            .replace("'stable'", "'experimental'")
+            .replace("'tcp','udp'", "'tcp'")
+            .replace("kind='direct'", "kind='tcp_split'\noffset=8");
+        let s = Strategy::parse(&t).unwrap();
+        assert_eq!(s.operation_name(), "tcp_split");
+        assert!(!s.live_allowed());
+        assert!(s.check_scope([Protocol::Tcp], false).is_ok());
+        assert!(s.check_scope([Protocol::Tcp], true).is_err());
+        assert!(Strategy::parse(&t.replace("'experimental'", "'stable'")).is_err());
+        assert!(Strategy::parse(&t.replace("offset=8", "offset=0")).is_err());
+        assert!(Strategy::parse(&t.replace("'tcp'", "'udp'")).is_err());
     }
     #[test]
     fn rejects_size() {

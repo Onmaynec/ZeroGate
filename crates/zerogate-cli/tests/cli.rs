@@ -73,3 +73,60 @@ fn multi_target_plan_is_offline() {
     assert_eq!(v["operation"], "direct");
     assert!(v["filter"].as_str().unwrap().contains(" or "));
 }
+#[test]
+fn lab_experimental_strategy_passes_all_scenarios() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/strategies/lab.tcp-split.toml");
+    for scenario in ["tcp4", "tcp6", "tls4", "tls6"] {
+        let x = command()
+            .args(["lab", "run", "--strategy"])
+            .arg(&path)
+            .args(["--scenario", scenario, "--json"])
+            .output()
+            .unwrap();
+        assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+        assert_eq!(v["passed"], true);
+        assert_eq!(v["outcome"], "split");
+        assert_eq!(v["output_packets"], 2);
+        assert_eq!(v["live_network_tested"], false);
+    }
+}
+#[test]
+fn experimental_strategy_rejected_before_driver() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/strategies/lab.tcp-split.toml");
+    let x = command()
+        .args([
+            "run",
+            "--target",
+            "192.0.2.1",
+            "--port",
+            "443",
+            "--mode",
+            "passthrough",
+            "--strategy",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(x.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&x.stderr).contains("Экспериментальная ZGS"));
+}
+#[test]
+fn config_plan_exposes_experimental_operation() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+    let x = command()
+        .args(["config", "plan", "--config"])
+        .arg(root.join("example.toml"))
+        .arg("--strategy")
+        .arg(root.join("strategies/lab.tcp-split.toml"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["operation"], "tcp_split");
+    assert_eq!(v["live_allowed"], false);
+    assert_eq!(v["driver_loaded"], false);
+}

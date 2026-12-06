@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha.1"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -12,6 +12,9 @@ repository = "https://github.com/Onmaynec/ZeroGate"
 [workspace.dependencies]
 zerogate-packet = { path = "crates/zerogate-packet" }
 zerogate-protocol = { path = "crates/zerogate-protocol" }
+zerogate-engine = { path = "crates/zerogate-engine" }
+zerogate-stream = { path = "crates/zerogate-stream" }
+zerogate-lab = { path = "crates/zerogate-lab" }
 zerogate-strategy = { path = "crates/zerogate-strategy" }
 zerogate-platform = { path = "crates/zerogate-platform" }
 zerogate-core = { path = "crates/zerogate-core" }

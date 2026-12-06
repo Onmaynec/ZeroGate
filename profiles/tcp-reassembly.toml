@@ -1,0 +1,10 @@
+# Демонстрационный адрес; замените адресом собственного тестового сервера.
+schema_version = 1
+target = "192.0.2.1"
+port = 443
+transport = "tcp"
+mode = "observe"
+seconds = 30
+max_flows = 1024
+flow_timeout_seconds = 60
+tcp_reassembly = true
