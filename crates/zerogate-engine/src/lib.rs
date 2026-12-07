@@ -11,7 +11,11 @@ pub enum Outcome {
     Split,
     Unsupported,
     OffsetOutsidePayload,
+    PayloadAlreadyFits,
+    OutputLimit,
 }
+
+pub const MAX_OUTPUT_PACKETS: usize = 16;
 
 pub struct Execution {
     pub outcome: Outcome,
@@ -35,29 +39,54 @@ impl Engine {
         };
         match self.0 {
             Operation::Direct {} => Ok(unchanged(Outcome::Direct)),
-            Operation::TcpSplit { offset } => {
+            Operation::TcpSplit { offset }
+            | Operation::TcpChunk {
+                max_payload: offset,
+            } => {
                 let Some(info) = eligible_tcp(packet) else {
                     return Ok(unchanged(Outcome::Unsupported));
                 };
-                let offset = usize::from(offset);
-                if offset >= info.payload_len {
-                    return Ok(unchanged(Outcome::OffsetOutsidePayload));
+                let limit = usize::from(offset);
+                let is_chunk = matches!(self.0, Operation::TcpChunk { .. });
+                if limit >= info.payload_len {
+                    return Ok(unchanged(if is_chunk {
+                        Outcome::PayloadAlreadyFits
+                    } else {
+                        Outcome::OffsetOutsidePayload
+                    }));
+                }
+                let count = if is_chunk {
+                    info.payload_len.div_ceil(limit)
+                } else {
+                    2
+                };
+                if count > MAX_OUTPUT_PACKETS {
+                    return Ok(unchanged(Outcome::OutputLimit));
                 }
                 let tcp = info.tcp.ok_or("Нет TCP")?;
                 let data = info.payload(packet).ok_or("Нет полезной нагрузки")?;
-                let mut first = packet[..info.payload_offset].to_vec();
-                let mut second = first.clone();
-                first.extend(&data[..offset]);
-                second.extend(&data[offset..]);
-                // PSH относится к последнему сегменту; SYN/FIN/RST/URG/ECN не поддерживаются.
-                first[tcp.header_offset + 13] &= !0x08;
-                second[tcp.header_offset + 4..tcp.header_offset + 8]
-                    .copy_from_slice(&tcp.sequence.wrapping_add(offset as u32).to_be_bytes());
-                normalize_tcp(&mut first)?;
-                normalize_tcp(&mut second)?;
+                let mut packets = Vec::with_capacity(count);
+                let mut pos = 0;
+                for i in 0..count {
+                    let end = if i + 1 == count {
+                        data.len()
+                    } else {
+                        pos + limit
+                    };
+                    let mut part = packet[..info.payload_offset].to_vec();
+                    part.extend_from_slice(&data[pos..end]);
+                    if i + 1 < count {
+                        part[tcp.header_offset + 13] &= !0x08;
+                    }
+                    part[tcp.header_offset + 4..tcp.header_offset + 8]
+                        .copy_from_slice(&tcp.sequence.wrapping_add(pos as u32).to_be_bytes());
+                    normalize_tcp(&mut part)?;
+                    packets.push(part);
+                    pos = end;
+                }
                 Ok(Execution {
                     outcome: Outcome::Split,
-                    packets: vec![first, second],
+                    packets,
                 })
             }
         }
@@ -272,6 +301,40 @@ mod tests {
             )),
             0x220d
         );
+    }
+    #[test]
+    fn bounded_chunk_and_fallback() {
+        for v6 in [false, true] {
+            let input = sample(v6, u32::MAX - 2, 0x18, b"abcdefghij");
+            let r = Engine(Operation::TcpChunk { max_payload: 3 })
+                .execute(&input)
+                .unwrap();
+            assert_eq!(r.outcome, Outcome::Split);
+            assert_eq!(r.packets.len(), 4);
+            let mut data = Vec::new();
+            for (i, p) in r.packets.iter().enumerate() {
+                let info = parse(p).unwrap();
+                assert!(verify_tcp_checksums(p));
+                assert_eq!(
+                    info.tcp.unwrap().sequence,
+                    (u32::MAX - 2).wrapping_add(data.len() as u32)
+                );
+                assert_eq!(info.tcp.unwrap().flags, if i == 3 { 0x18 } else { 0x10 });
+                data.extend_from_slice(info.payload(p).unwrap());
+            }
+            assert_eq!(data, b"abcdefghij");
+            let r = Engine(Operation::TcpChunk { max_payload: 10 })
+                .execute(&input)
+                .unwrap();
+            assert_eq!(r.outcome, Outcome::PayloadAlreadyFits);
+            assert_eq!(r.packets, [input]);
+            let huge = sample(v6, 10, 0x18, &[1; 17]);
+            let r = Engine(Operation::TcpChunk { max_payload: 1 })
+                .execute(&huge)
+                .unwrap();
+            assert_eq!(r.outcome, Outcome::OutputLimit);
+            assert_eq!(r.packets, [huge]);
+        }
     }
     #[test]
     fn malformed_inputs_are_not_modified() {

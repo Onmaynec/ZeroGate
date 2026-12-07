@@ -59,31 +59,77 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn tls(data: &[u8]) -> Observation {
+const TLS_HANDSHAKE_LIMIT: usize = 16_384;
+const TLS_RECORD_LIMIT: usize = 8;
+pub const TLS_PREFIX_LIMIT: usize = TLS_HANDSHAKE_LIMIT + 5 * TLS_RECORD_LIMIT;
+
+fn tls_record(data: &[u8]) -> Result<(&[u8], &[u8]), Observation> {
     if data.len() < 5 {
-        return Observation::Incomplete;
+        return Err(Observation::Incomplete);
     }
-    if data[1] != 3 || data[2] > 4 {
-        return Observation::Unknown;
+    if data[0] != 22 || data[1] != 3 || data[2] > 4 {
+        return Err(Observation::Unknown);
     }
     let len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    if !(4..=16384).contains(&len) {
-        return Observation::Malformed;
+    if !(1..=16_384).contains(&len) {
+        return Err(Observation::Malformed);
     }
-    let Some(record) = data.get(5..5 + len) else {
-        return Observation::Incomplete;
+    let Some((record, rest)) = data[5..].split_at_checked(len) else {
+        return Err(Observation::Incomplete);
     };
-    if record[0] != 1 {
-        return Observation::Unknown;
+    Ok((record, rest))
+}
+fn handshake(data: &[u8]) -> Option<Observation> {
+    if data.first().is_some_and(|b| *b != 1) {
+        return Some(Observation::Unknown);
     }
-    let hello_len = ((record[1] as usize) << 16) | ((record[2] as usize) << 8) | record[3] as usize;
-    let Some(hello) = record.get(4..4 + hello_len) else {
-        return Observation::Incomplete;
-    };
-    match client_hello(hello) {
+    if data.len() < 4 {
+        return None;
+    }
+    let len = ((data[1] as usize) << 16) | ((data[2] as usize) << 8) | data[3] as usize;
+    if len > TLS_HANDSHAKE_LIMIT - 4 {
+        return Some(Observation::Malformed);
+    }
+    let hello = data.get(4..4 + len)?;
+    Some(match client_hello(hello) {
         Some((sni, ech)) => Observation::TlsClientHello { sni, ech },
         None => Observation::Malformed,
+    })
+}
+fn tls(data: &[u8]) -> Observation {
+    let (first, mut rest) = match tls_record(data) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    // Обычная запись анализируется без выделения памяти.
+    if let Some(result) = handshake(first) {
+        return result;
     }
+    if rest.is_empty() {
+        return Observation::Incomplete;
+    }
+    // Сбор фрагментов одного handshake, не дешифрование и не полная TLS-сессия.
+    let mut joined = first.to_vec();
+    for index in 1..TLS_RECORD_LIMIT {
+        let (record, next) = match tls_record(rest) {
+            Ok(x) => x,
+            Err(Observation::Unknown) => return Observation::Malformed,
+            Err(e) => return e,
+        };
+        let room = TLS_HANDSHAKE_LIMIT - joined.len();
+        joined.extend_from_slice(&record[..record.len().min(room)]);
+        if let Some(result) = handshake(&joined) {
+            return result;
+        }
+        if joined.len() >= TLS_HANDSHAKE_LIMIT {
+            return Observation::Malformed;
+        }
+        rest = next;
+        if rest.is_empty() && index + 1 < TLS_RECORD_LIMIT {
+            return Observation::Incomplete;
+        }
+    }
+    Observation::Malformed
 }
 fn client_hello(hello: &[u8]) -> Option<(bool, bool)> {
     let mut c = Cursor(hello);
@@ -136,7 +182,11 @@ fn client_hello(hello: &[u8]) -> Option<(bool, bool)> {
             _ => {}
         }
     }
-    None
+    if ext.empty() {
+        Some((sni, ech))
+    } else {
+        None
+    }
 }
 fn has_sni(body: &[u8]) -> Option<bool> {
     let mut c = Cursor(body);
@@ -235,7 +285,11 @@ fn http(data: &[u8]) -> Observation {
             host = true;
         }
     }
-    Observation::Malformed
+    if rest.is_empty() {
+        Observation::HttpRequest { host }
+    } else {
+        Observation::Malformed
+    }
 }
 fn quic(data: &[u8]) -> Observation {
     // Только кандидат QUIC v1/v2 с long header, без разбора зашифрованного Initial.
@@ -307,6 +361,58 @@ mod tests {
         );
     }
     #[test]
+    fn client_hello_across_records_and_partial_headers() {
+        let original = hello(true, true);
+        let mut records = Vec::new();
+        for part in original[5..].chunks(20) {
+            records.extend([22, 3, 1]);
+            records.extend((part.len() as u16).to_be_bytes());
+            records.extend(part);
+        }
+        assert_eq!(
+            tls(&records),
+            Observation::TlsClientHello {
+                sni: true,
+                ech: true
+            }
+        );
+        for i in 0..records.len() {
+            assert!(!matches!(
+                tls(&records[..i]),
+                Observation::TlsClientHello { .. }
+            ));
+        }
+        let mut header_split = Vec::new();
+        let data = &original[5..];
+        for part in [&data[..1], &data[1..3], &data[3..]] {
+            header_split.extend([22, 3, 1]);
+            header_split.extend((part.len() as u16).to_be_bytes());
+            header_split.extend(part);
+        }
+        assert_eq!(
+            tls(&header_split),
+            Observation::TlsClientHello {
+                sni: true,
+                ech: true
+            }
+        );
+        header_split[6] = 23;
+        assert_eq!(tls(&header_split), Observation::Malformed);
+    }
+    #[test]
+    fn rejects_record_and_handshake_limits() {
+        let mut data = Vec::new();
+        for x in [1, 0, 0x10, 0, 0, 0, 0, 0, 0] {
+            data.extend([22, 3, 1, 0, 1, x]);
+        }
+        assert_eq!(tls(&data), Observation::Malformed);
+        assert_eq!(
+            tls(&[22, 3, 1, 0, 4, 1, 0xff, 0xff, 0xff]),
+            Observation::Malformed
+        );
+        assert_eq!(tls(&[22, 3, 1, 0, 0]), Observation::Malformed);
+    }
+    #[test]
     fn truncation_is_not_tls_success() {
         let h = hello(true, false);
         for i in 0..h.len() {
@@ -341,6 +447,34 @@ mod tests {
             Observation::Malformed
         );
         assert_eq!(http(b"GET / HTTP/1.1\r\n"), Observation::Incomplete);
+    }
+    #[test]
+    fn exact_header_and_extension_count_limits() {
+        let mut request = b"HEAD / HTTP/1.0\r\n".to_vec();
+        for _ in 0..128 {
+            request.extend(b"X-A: b\r\n");
+        }
+        request.extend(b"\r\n");
+        assert_eq!(http(&request), Observation::HttpRequest { host: false });
+        request.splice(
+            request.len() - 2..request.len() - 2,
+            b"X-B: c\r\n".iter().copied(),
+        );
+        assert_eq!(http(&request), Observation::Malformed);
+        let mut h = hello(false, false)[9..].to_vec();
+        h.truncate(41);
+        for n in [128u16, 129] {
+            let mut body = h.clone();
+            body.extend((n * 4).to_be_bytes());
+            for i in 0..n {
+                body.extend((0x1000 + i).to_be_bytes());
+                body.extend([0, 0]);
+            }
+            assert_eq!(
+                client_hello(&body),
+                if n == 128 { Some((false, false)) } else { None }
+            );
+        }
     }
     #[test]
     fn quic_candidate_not_arbitrary_udp() {

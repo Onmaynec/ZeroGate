@@ -44,10 +44,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./dist/ZeroGate/zerogate.exe config plan --config dist/ZeroGate/profiles/multi-target.toml --strategy dist/ZeroGate/profiles/strategies/baseline.direct.toml --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($Scenario in @("tcp4", "tcp6", "tls4", "tls6")) {
+          foreach ($Scenario in @("tcp4", "tcp6", "tls4", "tls6", "tls4_records", "tls6_records")) {
             & ./dist/ZeroGate/zerogate.exe lab run --strategy dist/ZeroGate/profiles/strategies/lab.tcp-split.toml --scenario $Scenario --json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          & ./dist/ZeroGate/zerogate.exe lab compare --suite dist/ZeroGate/profiles/lab-comparison.toml --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $Zip = "dist/ZeroGate-$Version-windows-x64.zip"
           Compress-Archive -Path dist/ZeroGate/* -DestinationPath $Zip
           (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLower() + '  ' + (Split-Path $Zip -Leaf) | Set-Content -Encoding ascii "$Zip.sha256"

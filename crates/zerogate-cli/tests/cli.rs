@@ -130,3 +130,65 @@ fn config_plan_exposes_experimental_operation() {
     assert_eq!(v["live_allowed"], false);
     assert_eq!(v["driver_loaded"], false);
 }
+#[test]
+fn suite_comparison_is_deterministic_and_offline() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles/lab-comparison.toml");
+    let run = || {
+        command()
+            .args(["lab", "compare", "--suite"])
+            .arg(&path)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let x = run();
+    let y = run();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    assert!(y.status.success());
+    assert_eq!(x.stdout, y.stdout);
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["passed"], true);
+    assert_eq!(v["total_cases"], 18);
+    assert_eq!(v["passed_cases"], 18);
+    assert_eq!(v["live_network_tested"], false);
+    assert_eq!(v["results"][0]["baseline"], true);
+    assert_eq!(v["results"][2]["operation"], "tcp_chunk");
+    assert_eq!(v["results"][2]["cases"].as_array().unwrap().len(), 6);
+}
+#[test]
+fn chunk_experimental_strategy_rejected_before_driver() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/strategies/lab.tcp-chunk.toml");
+    let x = command()
+        .args([
+            "run",
+            "--target",
+            "192.0.2.1",
+            "--port",
+            "443",
+            "--strategy",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(x.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&x.stderr).contains("Экспериментальная ZGS"));
+}
+#[test]
+fn multi_record_tls_lab() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/strategies/lab.tcp-chunk.toml");
+    let x = command()
+        .args(["lab", "run", "--strategy"])
+        .arg(path)
+        .args(["--scenario", "tls6_records", "--json"])
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["passed"], true);
+    assert_eq!(v["reassembly_reversed_with_duplicate"], true);
+    assert_eq!(v["expected_outcome"], "split");
+    assert!(v["largest_output_payload"].as_u64().unwrap() <= 16);
+}

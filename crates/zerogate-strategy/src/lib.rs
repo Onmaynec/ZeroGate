@@ -23,6 +23,7 @@ pub enum Channel {
 pub enum Operation {
     Direct {},
     TcpSplit { offset: u16 },
+    TcpChunk { max_payload: u16 },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -93,6 +94,13 @@ impl Strategy {
             [Operation::TcpSplit { .. }] => {
                 return Err("tcp_split: experimental, только tcp, offset 1–1460".into())
             }
+            [Operation::TcpChunk { max_payload }]
+                if (1..=1460).contains(max_payload)
+                    && self.channel == Channel::Experimental
+                    && self.protocols == [Protocol::Tcp] => {}
+            [Operation::TcpChunk { .. }] => {
+                return Err("tcp_chunk: experimental, только tcp, max_payload 1–1460".into())
+            }
             _ => return Err("ZGS v1: требуется ровно одна операция".into()),
         }
         Ok(())
@@ -113,6 +121,7 @@ impl Strategy {
         match self.operations.as_slice() {
             [Operation::Direct {}] => "direct",
             [Operation::TcpSplit { .. }] => "tcp_split",
+            [Operation::TcpChunk { .. }] => "tcp_chunk",
             _ => "invalid",
         }
     }
@@ -182,6 +191,20 @@ mod tests {
         assert!(Strategy::parse(&t.replace("'experimental'", "'stable'")).is_err());
         assert!(Strategy::parse(&t.replace("offset=8", "offset=0")).is_err());
         assert!(Strategy::parse(&t.replace("'tcp'", "'udp'")).is_err());
+    }
+    #[test]
+    fn chunk_validation() {
+        let t = BASE
+            .replace("'stable'", "'experimental'")
+            .replace("'tcp','udp'", "'tcp'")
+            .replace("kind='direct'", "kind='tcp_chunk'\nmax_payload=16");
+        let s = Strategy::parse(&t).unwrap();
+        assert_eq!(s.operation_name(), "tcp_chunk");
+        assert!(!s.live_allowed());
+        assert!(s.check_scope([Protocol::Tcp], true).is_err());
+        assert!(Strategy::parse(&t.replace("max_payload=16", "max_payload=1461")).is_err());
+        assert!(Strategy::parse(&t.replace("max_payload=16", "max_payload=0")).is_err());
+        assert!(Strategy::parse(&t.replace("'experimental'", "'stable'")).is_err());
     }
     #[test]
     fn rejects_size() {

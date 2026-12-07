@@ -13,3 +13,4 @@ zerogate-engine.workspace = true
 zerogate-strategy.workspace = true
 zerogate-stream.workspace = true
 serde.workspace = true
+toml.workspace = true

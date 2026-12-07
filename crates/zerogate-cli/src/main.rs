@@ -14,7 +14,9 @@ const HELP: &str = r#"ZeroGate — Anti-DPI Core (alpha)
   zerogate config validate --config ФАЙЛ [--json]
   zerogate config plan --config ФАЙЛ [--strategy ФАЙЛ] [--json]
   zerogate strategy validate --strategy ФАЙЛ [--json]
-  zerogate lab run --strategy ФАЙЛ [--scenario tcp4|tcp6|tls4|tls6] [--json]
+  zerogate lab run --strategy ФАЙЛ [--scenario СЦЕНАРИЙ] [--json]
+  zerogate lab compare --suite ФАЙЛ [--json]
+  Сценарии: tcp4, tcp6, tls4, tls6, tls4_records, tls6_records
   zerogate run --target IP --port ПОРТ [--transport tcp|udp]
                [--mode observe|passthrough] [--seconds 1..3600]
                [--strategy ФАЙЛ] [--driver-dir ПУТЬ] [--json]
@@ -22,7 +24,7 @@ const HELP: &str = r#"ZeroGate — Anti-DPI Core (alpha)
 
 Режим observe только наблюдает. Passthrough перехватывает и возвращает
 байты без изменения. Обход DPI в этой версии ещё не реализован в живом режиме.
-Экспериментальная tcp_split работает только на синтетических пакетах в lab run.
+Экспериментальные tcp_split и tcp_chunk работают только в автономной лаборатории.
 Укажите IP и порт собственного тестового сервера. Для живого запуска нужны
 Windows x64, проверенные файлы WinDivert 2.2.2 и права администратора.
 Остановка: Ctrl+C или истечение заданного времени (по умолчанию 30 с).
@@ -268,6 +270,21 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let report = zerogate_lab::run(&s, sc).map_err(|e| CliError::new(3, e))?;
             emit(o.json, json!(report), || {
                 println!("Автономная лаборатория: {:?}; операция {}; результат {:?}\nПакеты: {} -> {}; байты: {} -> {}\nКонтрольные суммы: {}; реконструкция: {}; обратный порядок: {}; проверка: {}",report.scenario,report.operation,report.outcome,report.input_packets,report.output_packets,report.input_payload_bytes,report.output_payload_bytes,report.checksums_valid,report.reassembly_in_order,report.reassembly_reversed_with_duplicate,report.passed);
+            });
+            Ok(if report.passed { 0 } else { 10 })
+        }
+        "lab" if args.get(1).map(String::as_str) == Some("compare") => {
+            let o = Options::parse(&args[2..], &["--suite"])?;
+            let report = zerogate_lab::compare(&PathBuf::from(o.required("--suite")?))
+                .map_err(|e| CliError::new(3, e))?;
+            emit(o.json, json!(report), || {
+                println!(
+                    "Автономное сравнение: {} из {} проверок; реальная сеть не тестировалась.",
+                    report.passed_cases, report.total_cases
+                );
+                for r in &report.results {
+                    println!("{} {} ({}): {}/{}; сегментаций {}; fallback {}; пакеты {}; IP-байты {}; разница с baseline {:+}",r.strategy_id,r.strategy_version,r.operation,r.cases_passed,report.scenarios,r.split_cases,r.fallback_cases,r.output_packets,r.output_wire_bytes,r.wire_bytes_delta_vs_baseline);
+                }
             });
             Ok(if report.passed { 0 } else { 10 })
         }

@@ -1,0 +1,4 @@
+# Детерминированное сравнение инвариантов на синтетических пакетах.
+schema_version = 1
+baseline = "strategies/baseline.direct.toml"
+candidates = ["strategies/lab.tcp-split.toml", "strategies/lab.tcp-chunk.toml"]

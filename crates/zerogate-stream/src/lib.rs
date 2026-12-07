@@ -8,8 +8,8 @@ use std::{
 use zerogate_packet::{FlowKey, PacketInfo};
 use zerogate_protocol::{inspect_payload, Observation};
 
-/// Максимум одной TLS-записи вместе с заголовком.
-pub const PREFIX_LIMIT: usize = 16_389;
+/// Максимум handshake с заголовками ограниченного числа TLS-записей.
+pub const PREFIX_LIMIT: usize = zerogate_protocol::TLS_PREFIX_LIMIT;
 pub const MAX_STREAMS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +32,7 @@ impl Prefix {
         }
     }
     fn insert(&mut self, base: u32, sequence: u32, mut data: &[u8]) -> Insert {
-        // Signed modular difference. Our window is far smaller than half the sequence space.
+        // Знаковая модульная разность; окно много меньше половины пространства sequence.
         let delta = sequence.wrapping_sub(base) as i32;
         let offset = if delta < 0 {
             let skip = delta.unsigned_abs() as usize;
