@@ -276,3 +276,22 @@ fn probe_plan_is_offline_and_explicit() {
         assert_eq!(x.status.code(), Some(2));
     }
 }
+
+#[test]
+fn https_plan_does_not_launch_curl_or_access_network() {
+    let x = command()
+        .args(["probe", "plan", "--service", "telegram", "--https", "on", "--json"])
+        .output()
+        .unwrap();
+    assert!(x.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["network_accessed"], false);
+    assert_eq!(v["schema_version"], 2);
+    assert_eq!(v["https_enabled"], true);
+    assert_eq!(v["network_profile"], "system-route-https-head-v1");
+    let x = command()
+        .args(["probe", "run", "--service", "all", "--https", "invalid"])
+        .output()
+        .unwrap();
+    assert_eq!(x.status.code(), Some(2));
+}

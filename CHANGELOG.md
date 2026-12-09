@@ -1,5 +1,12 @@
 # История изменений
 
+## [0.3.0-alpha.5] — Advanced Connectivity Diagnostics
+
+- Опциональный `probe plan/run --https on`: HTTPS HEAD с обязательной проверкой сертификата, по одному системно разрешённому адресу каждого семейства на endpoint. Без редиректов, пользовательской конфигурации curl и передачи учётных данных.
+- Системный curl используется только по явному opt-in; отсутствие инструмента отражается отдельно. Таймаут процесса и ограниченный вывод; HTTP-код без заголовков и тела.
+- JSON schema_version=2: `https_ipv4`, `https_ipv6`, отдельные TLS/HTTP HEAD статусы, `all_endpoints_https_responded`; `http_api`, QUIC и функции приложения по-прежнему not_tested. TCP-only остаётся default.
+- Тесты классификации ошибок, безопасных аргументов и offline plan; реальные сервисы не вызываются в CI.
+
 ## [0.3.0-alpha.4] — Service Connectivity Diagnostics
 
 - Добавлены opt-in `probe plan` / `probe run` и шесть фиксированных endpoint для YouTube, Discord и Telegram.

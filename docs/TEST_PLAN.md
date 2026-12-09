@@ -41,3 +41,8 @@
 ### Service Connectivity Diagnostics (alpha.4)
 
 Проверить offline plan, строгую валидацию service/timeout, ограничение попыток, исключение локальных адресов, статусы ошибок, loopback TCP без payload. CI не выполняет внешних запросов к сервисам. Реальная доступность и функциональные проверки остаются открытыми.
+
+
+### Advanced Connectivity Diagnostics (alpha.5)
+
+Offline plan с HTTPS opt-in, проверка фиксированных аргументов curl, классификация 2xx/3xx/4xx/5xx, certificate/TLS/timeout/unknown, отклонение неправильного флага. CI без внешних вызовов; живой TLS/HTTPS smoke test на контролируемой сети остаётся открытым.
