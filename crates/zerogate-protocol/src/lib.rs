@@ -8,7 +8,13 @@ pub enum Observation {
     Empty,
     HttpRequest { host: bool },
     TlsClientHello { sni: bool, ech: bool },
-    QuicLongHeader,
+    DnsQuery,
+    DnsResponse { rcode: u8, truncated: bool },
+    QuicInitial,
+    QuicZeroRtt,
+    QuicHandshake,
+    QuicRetry,
+    QuicVersionNegotiation,
     Incomplete,
     Malformed,
     Unknown,
@@ -18,6 +24,11 @@ pub fn inspect(info: &PacketInfo, packet: &[u8]) -> Observation {
     let Some(payload) = info.payload(packet) else {
         return Observation::Malformed;
     };
+    if info.flow.transport == Transport::Udp
+        && (info.flow.source_port == 53 || info.flow.destination_port == 53)
+    {
+        return dns(payload);
+    }
     inspect_payload(info.flow.transport, payload)
 }
 /// Наблюдение над непрерывным префиксом или полезной нагрузкой одного пакета.
@@ -291,36 +302,298 @@ fn http(data: &[u8]) -> Observation {
         Observation::Malformed
     }
 }
-fn quic(data: &[u8]) -> Observation {
-    // Только кандидат QUIC v1/v2 с long header, без разбора зашифрованного Initial.
-    if data[0] & 0xc0 != 0xc0 {
-        return Observation::Unknown;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsError {
+    Incomplete,
+    Malformed,
+}
+
+/// Возвращает позицию после имени, корректно обрабатывая только ограниченные
+/// обратные compression pointers. Содержимое имени не декодируется и не сохраняется.
+fn dns_name_end(message: &[u8], start: usize) -> Result<usize, DnsError> {
+    let mut pos = start;
+    let mut resume = None;
+    let mut expanded_len = 1usize;
+    let mut jumps = 0usize;
+    loop {
+        let label = *message.get(pos).ok_or(DnsError::Incomplete)?;
+        match label & 0xc0 {
+            0x00 => {
+                pos += 1;
+                if label == 0 {
+                    return Ok(resume.unwrap_or(pos));
+                }
+                expanded_len = expanded_len.saturating_add(usize::from(label) + 1);
+                if expanded_len > 255 {
+                    return Err(DnsError::Malformed);
+                }
+                let end = pos
+                    .checked_add(usize::from(label))
+                    .ok_or(DnsError::Malformed)?;
+                message.get(pos..end).ok_or(DnsError::Incomplete)?;
+                pos = end;
+            }
+            0xc0 => {
+                let low_pos = pos.checked_add(1).ok_or(DnsError::Malformed)?;
+                let low = *message.get(low_pos).ok_or(DnsError::Incomplete)?;
+                let pointer = (usize::from(label & 0x3f) << 8) | usize::from(low);
+                // RFC 1035 compression points backwards to an earlier name/label.
+                if pointer < 12 || pointer >= pos {
+                    return Err(DnsError::Malformed);
+                }
+                if resume.is_none() {
+                    resume = Some(pos + 2);
+                }
+                jumps += 1;
+                if jumps > 32 {
+                    return Err(DnsError::Malformed);
+                }
+                pos = pointer;
+            }
+            _ => return Err(DnsError::Malformed),
+        }
     }
-    if data.len() < 7 {
+}
+
+/// Структурная диагностика DNS поверх UDP/53. Имена, ответы и RDATA не сохраняются.
+fn dns(data: &[u8]) -> Observation {
+    if data.len() < 12 {
         return Observation::Incomplete;
     }
-    let mut c = Cursor(&data[1..]);
-    let version = c
-        .take(4)
-        .and_then(|v| v.try_into().ok())
-        .map(u32::from_be_bytes);
-    if !matches!(version, Some(1 | 0x6b3343cf)) {
+    let flags = u16::from_be_bytes([data[2], data[3]]);
+    let opcode = (flags >> 11) & 0x0f;
+    if opcode != 0 {
         return Observation::Unknown;
     }
-    match (|| {
-        let dcid = c.vector8()?;
-        let scid = c.vector8()?;
-        Some(dcid.len() <= 20 && scid.len() <= 20 && !c.empty())
-    })() {
-        Some(true) => Observation::QuicLongHeader,
-        Some(false) => Observation::Malformed,
-        None => Observation::Incomplete,
+    if flags & 0x0040 != 0 {
+        return Observation::Malformed;
     }
+    let response = flags & 0x8000 != 0;
+    let rcode = (flags & 0x000f) as u8;
+    if !response && rcode != 0 {
+        return Observation::Malformed;
+    }
+    let questions = usize::from(u16::from_be_bytes([data[4], data[5]]));
+    let answers = usize::from(u16::from_be_bytes([data[6], data[7]]));
+    let authority = usize::from(u16::from_be_bytes([data[8], data[9]]));
+    let additional = usize::from(u16::from_be_bytes([data[10], data[11]]));
+    if questions > 128 || answers + authority + additional > 512 || (!response && questions == 0) {
+        return Observation::Malformed;
+    }
+
+    let mut offset = 12usize;
+    for _ in 0..questions {
+        offset = match dns_name_end(data, offset) {
+            Ok(end) => end,
+            Err(DnsError::Incomplete) => return Observation::Incomplete,
+            Err(DnsError::Malformed) => return Observation::Malformed,
+        };
+        let Some(end) = offset.checked_add(4) else {
+            return Observation::Malformed;
+        };
+        if data.get(offset..end).is_none() {
+            return Observation::Incomplete;
+        }
+        offset = end;
+    }
+    for _ in 0..(answers + authority + additional) {
+        offset = match dns_name_end(data, offset) {
+            Ok(end) => end,
+            Err(DnsError::Incomplete) => return Observation::Incomplete,
+            Err(DnsError::Malformed) => return Observation::Malformed,
+        };
+        let Some(fixed_end) = offset.checked_add(10) else {
+            return Observation::Malformed;
+        };
+        let Some(fixed) = data.get(offset..fixed_end) else {
+            return Observation::Incomplete;
+        };
+        let data_len = usize::from(u16::from_be_bytes([fixed[8], fixed[9]]));
+        let Some(end) = fixed_end.checked_add(data_len) else {
+            return Observation::Malformed;
+        };
+        if data.get(fixed_end..end).is_none() {
+            return Observation::Incomplete;
+        }
+        offset = end;
+    }
+    if offset != data.len() {
+        return Observation::Malformed;
+    }
+    if response {
+        Observation::DnsResponse {
+            rcode,
+            truncated: flags & 0x0200 != 0,
+        }
+    } else {
+        Observation::DnsQuery
+    }
+}
+
+fn quic_varint(data: &[u8], offset: usize) -> Result<(u64, usize), Observation> {
+    let first = *data.get(offset).ok_or(Observation::Incomplete)?;
+    let width = 1usize << (first >> 6);
+    let end = offset
+        .checked_add(width)
+        .ok_or(Observation::Malformed)?;
+    let bytes = data.get(offset..end).ok_or(Observation::Incomplete)?;
+    let mut value = u64::from(bytes[0] & 0x3f);
+    for byte in &bytes[1..] {
+        value = (value << 8) | u64::from(*byte);
+    }
+    Ok((value, width))
+}
+
+/// Ограниченная классификация QUIC v1/v2 long headers. Payload не дешифруется.
+fn quic(data: &[u8]) -> Observation {
+    let Some(&first) = data.first() else {
+        return Observation::Empty;
+    };
+    if first & 0x80 == 0 {
+        return Observation::Unknown;
+    }
+    if data.len() < 5 {
+        return Observation::Incomplete;
+    }
+    let version = u32::from_be_bytes(data[1..5].try_into().unwrap());
+    let mut offset = 5usize;
+
+    let Some(&dcid_len) = data.get(offset) else {
+        return Observation::Incomplete;
+    };
+    offset += 1;
+    if dcid_len > 20 {
+        return Observation::Malformed;
+    }
+    let Some(end) = offset.checked_add(usize::from(dcid_len)) else {
+        return Observation::Malformed;
+    };
+    if data.get(offset..end).is_none() {
+        return Observation::Incomplete;
+    }
+    offset = end;
+
+    let Some(&scid_len) = data.get(offset) else {
+        return Observation::Incomplete;
+    };
+    offset += 1;
+    if scid_len > 20 {
+        return Observation::Malformed;
+    }
+    let Some(end) = offset.checked_add(usize::from(scid_len)) else {
+        return Observation::Malformed;
+    };
+    if data.get(offset..end).is_none() {
+        return Observation::Incomplete;
+    }
+    offset = end;
+
+    if version == 0 {
+        let versions_len = data.len() - offset;
+        return if versions_len >= 4 && versions_len % 4 == 0 {
+            Observation::QuicVersionNegotiation
+        } else if versions_len < 4 {
+            Observation::Incomplete
+        } else {
+            Observation::Malformed
+        };
+    }
+    if !matches!(version, 1 | 0x6b33_43cf) {
+        return Observation::Unknown;
+    }
+    if first & 0x40 == 0 {
+        return Observation::Malformed;
+    }
+
+    let packet_type = (first >> 4) & 0x03;
+    let kind = if version == 1 {
+        match packet_type {
+            0 => Observation::QuicInitial,
+            1 => Observation::QuicZeroRtt,
+            2 => Observation::QuicHandshake,
+            _ => Observation::QuicRetry,
+        }
+    } else {
+        match packet_type {
+            0 => Observation::QuicRetry,
+            1 => Observation::QuicInitial,
+            2 => Observation::QuicZeroRtt,
+            _ => Observation::QuicHandshake,
+        }
+    };
+    if kind == Observation::QuicRetry {
+        return if data.len().saturating_sub(offset) >= 16 {
+            Observation::QuicRetry
+        } else {
+            Observation::Incomplete
+        };
+    }
+    if kind == Observation::QuicInitial {
+        let (token_len, width) = match quic_varint(data, offset) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        offset += width;
+        let Ok(token_len) = usize::try_from(token_len) else {
+            return Observation::Malformed;
+        };
+        let Some(end) = offset.checked_add(token_len) else {
+            return Observation::Malformed;
+        };
+        if data.get(offset..end).is_none() {
+            return Observation::Incomplete;
+        }
+        offset = end;
+    }
+    let (packet_len, width) = match quic_varint(data, offset) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    offset += width;
+    if packet_len == 0 {
+        return Observation::Malformed;
+    }
+    let Ok(packet_len) = usize::try_from(packet_len) else {
+        return Observation::Malformed;
+    };
+    let Some(end) = offset.checked_add(packet_len) else {
+        return Observation::Malformed;
+    };
+    if data.get(offset..end).is_none() {
+        return Observation::Incomplete;
+    }
+    kind
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zerogate_packet::parse;
+
+    fn dns_query() -> Vec<u8> {
+        let mut data = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        data.extend([7]);
+        data.extend(b"example");
+        data.extend([3]);
+        data.extend(b"com");
+        data.extend([0, 0, 1, 0, 1]);
+        data
+    }
+
+    fn udp_packet(source_port: u16, destination_port: u16, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0; 28 + payload.len()];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&((28 + payload.len()) as u16).to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[192, 0, 2, 2]);
+        packet[16..20].copy_from_slice(&[192, 0, 2, 1]);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet[28..].copy_from_slice(payload);
+        packet
+    }
+
     fn hello(add_sni: bool, add_ech: bool) -> Vec<u8> {
         let mut h = vec![3, 3];
         h.extend([0; 32]);
@@ -477,13 +750,98 @@ mod tests {
         }
     }
     #[test]
-    fn quic_candidate_not_arbitrary_udp() {
+    fn dns_queries_responses_and_compression_are_structurally_checked() {
+        assert_eq!(dns(&dns_query()), Observation::DnsQuery);
+
+        let mut response = dns_query();
+        response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
         assert_eq!(
-            quic(&[0xc0, 0, 0, 0, 1, 1, 1, 0, 0]),
-            Observation::QuicLongHeader
+            dns(&response),
+            Observation::DnsResponse {
+                rcode: 0,
+                truncated: false
+            }
         );
-        assert_eq!(quic(&[0x40, 0, 0, 0, 1, 1, 1, 0, 0]), Observation::Unknown);
-        assert_eq!(quic(&[0xc0, 0, 0, 0, 1, 20, 1]), Observation::Incomplete);
+
+        let mut nxdomain = dns_query();
+        nxdomain[2..4].copy_from_slice(&0x8183u16.to_be_bytes());
+        assert_eq!(
+            dns(&nxdomain),
+            Observation::DnsResponse {
+                rcode: 3,
+                truncated: false
+            }
+        );
+        let mut truncated = dns_query();
+        truncated[2..4].copy_from_slice(&0x8380u16.to_be_bytes());
+        assert_eq!(
+            dns(&truncated),
+            Observation::DnsResponse {
+                rcode: 0,
+                truncated: true
+            }
+        );
+    }
+
+    #[test]
+    fn dns_rejects_pointer_loops_truncation_and_trailing_data() {
+        assert_eq!(dns(&[0; 8]), Observation::Incomplete);
+        let mut looped = dns_query();
+        looped[12..14].copy_from_slice(&[0xc0, 0x0c]);
+        assert_eq!(dns(&looped), Observation::Malformed);
+
+        let mut truncated = dns_query();
+        truncated.pop();
+        assert_eq!(dns(&truncated), Observation::Incomplete);
+
+        let mut trailing = dns_query();
+        trailing.push(0);
+        assert_eq!(dns(&trailing), Observation::Malformed);
+    }
+
+    #[test]
+    fn dns_inspection_is_scoped_to_port_53() {
+        let payload = dns_query();
+        let packet = udp_packet(53000, 53, &payload);
+        let info = parse(&packet).unwrap();
+        assert_eq!(inspect(&info, &packet), Observation::DnsQuery);
+
+        let packet = udp_packet(53000, 443, &payload);
+        let info = parse(&packet).unwrap();
+        assert_eq!(inspect(&info, &packet), Observation::Unknown);
+    }
+
+    #[test]
+    fn quic_v1_v2_and_version_negotiation_headers() {
+        let initial_v1 = [0xc0, 0, 0, 0, 1, 1, 0xaa, 0, 0, 1, 0x01];
+        assert_eq!(quic(&initial_v1), Observation::QuicInitial);
+
+        let zero_rtt_v1 = [0xd0, 0, 0, 0, 1, 0, 0, 1, 0x01];
+        assert_eq!(quic(&zero_rtt_v1), Observation::QuicZeroRtt);
+
+        let handshake_v1 = [0xe0, 0, 0, 0, 1, 0, 0, 1, 0x01];
+        assert_eq!(quic(&handshake_v1), Observation::QuicHandshake);
+
+        let mut retry_v1 = vec![0xf0, 0, 0, 0, 1, 0, 0];
+        retry_v1.extend([0xaa; 16]);
+        assert_eq!(quic(&retry_v1), Observation::QuicRetry);
+
+        let initial_v2 = [0xd0, 0x6b, 0x33, 0x43, 0xcf, 0, 0, 0, 0, 1, 0x01];
+        assert_eq!(quic(&initial_v2), Observation::QuicInitial);
+
+        let version_negotiation = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert_eq!(quic(&version_negotiation), Observation::QuicVersionNegotiation);
+    }
+
+    #[test]
+    fn quic_rejects_bad_lengths_and_unknown_versions_safely() {
+        assert_eq!(quic(&[0x40, 0, 0, 0, 1, 0, 0]), Observation::Unknown);
+        assert_eq!(quic(&[0xc0, 0, 0, 0]), Observation::Incomplete);
+        assert_eq!(quic(&[0xc0, 0, 0, 0, 1, 21]), Observation::Malformed);
+        assert_eq!(quic(&[0xc0, 0, 0, 0, 1, 0, 0, 0, 2, 0]), Observation::Incomplete);
+        assert_eq!(quic(&[0xc0, 0, 0, 0, 9, 0, 0]), Observation::Unknown);
     }
     #[test]
     fn malformed_inputs_do_not_panic() {
