@@ -79,3 +79,7 @@ executable = 'C:\Program Files\Vendor\browser-helper.exe'
 ## Автоматические проверки
 
 Unit tests покрывают нормализацию пути, запрет basename/wildcard/traversal, точное сравнение путей, endpoint reuse, PID reuse, позднее FLOW_DELETED, конфликтующие endpoint, unknown owner, переполнение, TTL и IPv4/IPv6 TCP/UDP ключи. Windows CI дополнительно открывает текущий процесс с PROCESS_QUERY_LIMITED_INFORMATION, сверяет полный путь и FILETIME создания и проверяет отказ для искусственного FLOW timestamp до старта процесса. Core tests проверяют app matched/excluded/unknown и неизменность Passthrough. CLI test проверяет offline plan без загрузки драйвера.
+
+## Исправление alpha.6
+
+WinDivert 2.2.2 использует host-order 128-bit FLOW addresses; `WinDivertHelperHtonIPv6Address` меняет порядок всех 16 байт. Старый decoder переставлял байты только внутри 32-bit words. Независимые byte fixtures; live attribution требует повторной приёмки. `flow_diagnostics` — nullable агрегат run-отчёта: received, rejected_address, outside_scope, established, deleted, snapshot_failed, table_rejected, delete_miss, receive_error. Снимается после завершения FLOW worker; очередь может содержать события после последнего сетевого пакета. Это счётчики событий, не пакетов, без идентификаторов. Unknown/direct политика неизменна.

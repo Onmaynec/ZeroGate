@@ -1,5 +1,13 @@
 # История изменений
 
+## [0.3.0-alpha.6] — Windows Compatibility & Process Attribution Fix
+
+- ASCII и вычисление default destination в теле скрипта, UseBasicParsing; CI проверяет PowerShell 5.1 без параметра и 7 с явным параметром.
+- `doctor` сообщает `is_elevated` (null если неизвестно); живой запуск проверяет TokenElevation до открытия WinDivert, без автоматического повышения прав.
+- Исправлена перестановка всех 16 байт host-order FLOW IP; независимые literal fixtures и проверка Windows token.
+- Агрегированные `flow_diagnostics` при app scope: события, отбрасывания, snapshot failures, ошибки таблицы и recv. Без PID, IP, путей или payload.
+- alpha.4: 18/18 offline; два Observe по 100 пакетов/20 HTTP; Passthrough 100/100 forwarded; app scope 200 unknown. Повторная физическая приёмка alpha.6 не выполнена.
+
 ## [0.3.0-alpha.5] — Advanced Connectivity Diagnostics
 
 - Опциональный `probe plan/run --https on`: HTTPS HEAD с обязательной проверкой сертификата, по одному системно разрешённому адресу каждого семейства на endpoint. Без редиректов, пользовательской конфигурации curl и передачи учётных данных.

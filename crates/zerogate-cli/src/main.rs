@@ -196,14 +196,16 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let o = Options::parse(&args[1..], &["--driver-dir"])?;
             let path = o.driver_dir()?;
             let os = zerogate_windivert::supported();
+            let elevation = zerogate_windivert::is_elevated().ok();
             let verify = zerogate_windivert::verify_driver_dir(&path);
             let verified = verify.is_ok();
             let error = verify.err().map(|e| e.to_string());
             emit(
                 o.json,
-                json!({"schema_version":1,"version":VERSION,"platform":env::consts::OS,"arch":env::consts::ARCH,"platform_supported":os,"driver_files_verified":verified,"driver_error":error,"live_driver_tested":false}),
+                json!({"schema_version":1,"version":VERSION,"platform":env::consts::OS,"arch":env::consts::ARCH,"platform_supported":os,"is_elevated":elevation,"driver_files_verified":verified,"driver_error":error,"live_driver_tested":false}),
                 || {
                     println!("ZeroGate {VERSION}\nПлатформа: {} {}\nПоддержка живого режима: {}\nФайлы WinDivert: {}\nДрайвер не загружался, живой тест не выполнялся.",env::consts::OS,env::consts::ARCH,if os{"да"}else{"нет"},if verified{"хеши совпадают"}else{"не подтверждены"});
+                    println!("Administrator elevation: {elevation:?}");
                     if let Some(e) = &error {
                         eprintln!("{e}");
                     }
