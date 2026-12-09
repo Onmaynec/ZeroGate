@@ -867,10 +867,8 @@ mod process_flow_tests {
         let mut qpc = 0i64;
         assert_ne!(unsafe { QueryPerformanceCounter(&mut qpc) }, 0);
         let identity = snapshot_process(std::process::id(), qpc, clock).unwrap();
-        let expected = normalize_executable_path(
-            &std::env::current_exe().unwrap().to_string_lossy(),
-        )
-        .unwrap();
+        let expected =
+            normalize_executable_path(&std::env::current_exe().unwrap().to_string_lossy()).unwrap();
         assert_eq!(identity.pid, std::process::id());
         assert!(identity.created_at > 0);
         assert_eq!(identity.executable.as_ref(), expected);
