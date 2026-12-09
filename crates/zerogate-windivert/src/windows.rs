@@ -862,6 +862,31 @@ mod process_flow_tests {
     }
 
     #[test]
+    fn current_process_snapshot_has_stable_path_and_creation_time() {
+        let clock = EventClock::capture().unwrap();
+        let mut qpc = 0i64;
+        assert_ne!(unsafe { QueryPerformanceCounter(&mut qpc) }, 0);
+        let identity = snapshot_process(std::process::id(), qpc, clock).unwrap();
+        let expected = normalize_executable_path(
+            &std::env::current_exe().unwrap().to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(identity.pid, std::process::id());
+        assert!(identity.created_at > 0);
+        assert_eq!(identity.executable.as_ref(), expected);
+    }
+
+    #[test]
+    fn process_snapshot_rejects_a_pid_created_after_the_flow_event() {
+        let clock = EventClock {
+            qpc_base: 0,
+            frequency: 10_000_000,
+            filetime_base: 1,
+        };
+        assert!(snapshot_process(std::process::id(), 1, clock).is_none());
+    }
+
+    #[test]
     fn qpc_event_clock_conversion_is_bounded() {
         let clock = EventClock {
             qpc_base: 100,
