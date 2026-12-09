@@ -1,0 +1,13 @@
+[package]
+name = "zerogate-windivert"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+zerogate-platform.workspace = true
+zerogate-core.workspace = true
+sha2.workspace = true

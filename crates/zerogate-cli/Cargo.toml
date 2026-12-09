@@ -1,0 +1,21 @@
+[package]
+name = "zerogate-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "zerogate"
+path = "src/main.rs"
+
+[dependencies]
+zerogate-lab.workspace = true
+zerogate-core.workspace = true
+zerogate-platform.workspace = true
+zerogate-windivert.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zerogate-strategy.workspace = true

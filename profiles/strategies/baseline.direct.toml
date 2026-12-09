@@ -1,0 +1,9 @@
+schema_version = 1
+id = "baseline.direct"
+version = "1.0.0"
+min_engine = "0.1.0-alpha.2"
+channel = "stable"
+protocols = ["tcp", "udp"]
+
+[[operations]]
+kind = "direct"

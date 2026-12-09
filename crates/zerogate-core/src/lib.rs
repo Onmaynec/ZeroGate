@@ -1,0 +1,693 @@
+//! Управление конфигурацией, потоками и прозрачным сетевым циклом.
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    path::Path,
+    time::{Duration, Instant},
+};
+use zerogate_packet::{parse, FlowKey, MAX_PACKET_SIZE};
+use zerogate_platform::{BackendError, Mode, PacketBackend, Received};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    Observe,
+    Passthrough,
+}
+impl From<RunMode> for Mode {
+    fn from(m: RunMode) -> Self {
+        match m {
+            RunMode::Observe => Self::Observe,
+            RunMode::Passthrough => Self::Passthrough,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeTarget {
+    pub target: IpAddr,
+    pub port: u16,
+    pub transport: Transport,
+}
+
+impl ScopeTarget {
+    fn validate(&self) -> Result<(), String> {
+        let special = match self.target {
+            IpAddr::V4(a) => {
+                a.is_unspecified()
+                    || a.is_loopback()
+                    || a.is_multicast()
+                    || a.is_broadcast()
+                    || a.is_link_local()
+            }
+            IpAddr::V6(a) => {
+                a.is_unspecified()
+                    || a.is_loopback()
+                    || a.is_multicast()
+                    || a.is_unicast_link_local()
+                    || a.to_ipv4_mapped().is_some()
+            }
+        };
+        if special {
+            return Err("Служебные, loopback и multicast адреса запрещены".into());
+        }
+        if self.port == 0 {
+            return Err("Порт должен быть в диапазоне 1–65535".into());
+        }
+        Ok(())
+    }
+    fn matches(self, key: FlowKey) -> bool {
+        self.target == key.destination
+            && self.port == key.destination_port
+            && matches!(
+                (self.transport, key.transport),
+                (Transport::Tcp, zerogate_packet::Transport::Tcp)
+                    | (Transport::Udp, zerogate_packet::Transport::Udp)
+            )
+    }
+    fn clause(self) -> String {
+        let (family, field) = match self.target {
+            IpAddr::V4(_) => ("ip", "ip.DstAddr"),
+            IpAddr::V6(_) => ("ipv6", "ipv6.DstAddr"),
+        };
+        let (proto, port) = match self.transport {
+            Transport::Tcp => ("tcp", "tcp.DstPort"),
+            Transport::Udp => ("udp", "udp.DstPort"),
+        };
+        format!(
+            "{family} and {proto} and {field} == {} and {port} == {}",
+            self.target, self.port
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub schema_version: u32,
+    pub target: IpAddr,
+    pub port: u16,
+    pub transport: Transport,
+    pub mode: RunMode,
+    pub seconds: u32,
+    pub max_flows: usize,
+    pub flow_timeout_seconds: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_targets: Vec<ScopeTarget>,
+    /// Диагностика начального TCP-префикса в оперативной памяти.
+    #[serde(default)]
+    pub tcp_reassembly: bool,
+}
+impl Config {
+    pub fn new(
+        target: IpAddr,
+        port: u16,
+        transport: Transport,
+        mode: RunMode,
+        seconds: u32,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            target,
+            port,
+            transport,
+            mode,
+            seconds,
+            max_flows: 1024,
+            flow_timeout_seconds: 60,
+            additional_targets: Vec::new(),
+            tcp_reassembly: false,
+        }
+    }
+    pub fn load(path: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("Не удалось открыть конфигурацию: {e}"))?;
+        let mut bytes = Vec::new();
+        file.take(65_537)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Ошибка чтения конфигурации: {e}"))?;
+        if bytes.len() > 65_536 {
+            return Err("Конфигурация больше 64 КиБ".into());
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| "Конфигурация должна быть UTF-8")?;
+        let config: Self = toml::from_str(text).map_err(|e| format!("Ошибка TOML: {e}"))?;
+        config.validate()?;
+        Ok(config)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != 1 {
+            return Err("Неподдерживаемая версия конфигурации".into());
+        }
+        if self.additional_targets.len() >= 16 {
+            return Err("Не более 16 целей".into());
+        }
+        let mut seen = HashSet::new();
+        for target in self.targets() {
+            target.validate()?;
+            if !seen.insert(target) {
+                return Err("Повтор сетевой цели".into());
+            }
+        }
+        if !(1..=3600).contains(&self.seconds) {
+            return Err("Время работы: 1–3600 секунд".into());
+        }
+        if !(1..=4096).contains(&self.max_flows) {
+            return Err("max_flows: 1–4096".into());
+        }
+        if !(1..=3600).contains(&self.flow_timeout_seconds) {
+            return Err("flow_timeout_seconds: 1–3600".into());
+        }
+        Ok(())
+    }
+    pub fn targets(&self) -> impl Iterator<Item = ScopeTarget> + '_ {
+        std::iter::once(ScopeTarget {
+            target: self.target,
+            port: self.port,
+            transport: self.transport,
+        })
+        .chain(self.additional_targets.iter().copied())
+    }
+    pub fn matches_flow(&self, key: FlowKey) -> bool {
+        self.targets().any(|t| t.matches(key))
+    }
+    /// Каждая цель — неделимая тройка IP, порт и транспорт.
+    pub fn filter(&self) -> Result<String, String> {
+        self.validate()?;
+        let prefix = "outbound and !loopback and !impostor and ";
+        if self.additional_targets.is_empty() {
+            return Ok(format!(
+                "{prefix}{}",
+                self.targets().next().unwrap().clause()
+            ));
+        }
+        let clauses = self
+            .targets()
+            .map(|t| format!("({})", t.clause()))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        Ok(format!("{prefix}({clauses})"))
+    }
+}
+
+#[derive(Debug)]
+pub struct FlowTracker {
+    entries: HashMap<FlowKey, Instant>,
+    max: usize,
+    ttl: Duration,
+    last_cleanup: Instant,
+}
+impl FlowTracker {
+    pub fn new(max: usize, ttl: Duration, now: Instant) -> Self {
+        Self {
+            entries: HashMap::with_capacity(max.min(4096)),
+            max: max.min(4096),
+            ttl,
+            last_cleanup: now,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn prune(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, last| now.saturating_duration_since(*last) < self.ttl);
+        self.last_cleanup = now;
+    }
+    /// При заполнении таблицы новые потоки не вытесняют действующие; они всё равно передаются.
+    pub fn record(&mut self, key: FlowKey, finished: bool, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_cleanup) >= Duration::from_secs(1) {
+            self.prune(now);
+        }
+        if finished {
+            self.entries.remove(&key);
+            return true;
+        }
+        if let Some(last) = self.entries.get_mut(&key) {
+            *last = now;
+            return true;
+        }
+        if self.entries.len() >= self.max {
+            return false;
+        }
+        self.entries.insert(key, now);
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    #[default]
+    BackendEnded,
+    UserRequest,
+    DurationElapsed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ProtocolStats {
+    pub empty: u64,
+    pub http_requests: u64,
+    pub http_host_present: u64,
+    pub tls_client_hellos: u64,
+    pub tls_sni_present: u64,
+    pub tls_ech_present: u64,
+    pub quic_candidates: u64,
+    pub incomplete: u64,
+    pub malformed: u64,
+    pub unknown: u64,
+}
+impl ProtocolStats {
+    fn record(&mut self, o: zerogate_protocol::Observation) {
+        use zerogate_protocol::Observation::*;
+        fn inc(n: &mut u64) {
+            *n = n.saturating_add(1);
+        }
+        match o {
+            Empty => inc(&mut self.empty),
+            HttpRequest { host } => {
+                inc(&mut self.http_requests);
+                if host {
+                    inc(&mut self.http_host_present);
+                }
+            }
+            TlsClientHello { sni, ech } => {
+                inc(&mut self.tls_client_hellos);
+                if sni {
+                    inc(&mut self.tls_sni_present);
+                }
+                if ech {
+                    inc(&mut self.tls_ech_present);
+                }
+            }
+            QuicLongHeader => inc(&mut self.quic_candidates),
+            Incomplete => inc(&mut self.incomplete),
+            Malformed => inc(&mut self.malformed),
+            Unknown => inc(&mut self.unknown),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Stats {
+    pub packets: u64,
+    pub bytes: u64,
+    pub forwarded: u64,
+    pub parsed: u64,
+    pub unparsed: u64,
+    pub flow_limit_hits: u64,
+    pub active_flows: usize,
+    pub out_of_scope: u64,
+    pub protocols: ProtocolStats,
+    pub stop_reason: StopReason,
+    pub drain_packets: u64,
+    pub reassembly: Option<zerogate_stream::StreamStats>,
+}
+
+/// Прозрачная передача выполняется ДО разбора: ошибка парсера не уничтожает пакет.
+/// Проверка остановки backend происходит и при отсутствии пакетов.
+pub fn pump<B: PacketBackend>(
+    backend: &mut B,
+    config: &Config,
+    mut stop: impl FnMut() -> bool,
+) -> Result<Stats, BackendError> {
+    config.validate().map_err(BackendError)?;
+    let mut buffer = vec![0; MAX_PACKET_SIZE];
+    let started = Instant::now();
+    let duration = Duration::from_secs(config.seconds.into());
+    let mut flows = FlowTracker::new(
+        config.max_flows,
+        Duration::from_secs(config.flow_timeout_seconds.into()),
+        started,
+    );
+    let mut streams = config.tcp_reassembly.then(|| {
+        zerogate_stream::StreamTable::new(
+            config.max_flows,
+            Duration::from_secs(config.flow_timeout_seconds.into()),
+            started,
+        )
+    });
+    let mut stats = Stats::default();
+    let mut drain_started: Option<Instant> = None;
+    let result = (|| {
+        loop {
+            if drain_started.is_none() {
+                let reason = if stop() {
+                    Some(StopReason::UserRequest)
+                } else if started.elapsed() >= duration {
+                    Some(StopReason::DurationElapsed)
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    backend.stop_receiving()?;
+                    stats.stop_reason = reason;
+                    drain_started = Some(Instant::now());
+                }
+            }
+            if drain_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
+                return Err(BackendError(
+                    "Превышено время завершения очереди backend".into(),
+                ));
+            }
+            match backend.receive(&mut buffer)? {
+                Received::End => break,
+                Received::Timeout => {
+                    flows.prune(Instant::now());
+                    if let Some(streams) = streams.as_mut() {
+                        streams.prune(Instant::now());
+                    }
+                    if drain_started.is_some() {
+                        return Err(BackendError(
+                            "Backend не завершил приём после остановки".into(),
+                        ));
+                    }
+                }
+                Received::Packet(len) => {
+                    if len == 0 || len > buffer.len() {
+                        return Err(BackendError("Некорректная длина пакета backend".into()));
+                    }
+                    let packet = &buffer[..len];
+                    if config.mode == RunMode::Passthrough {
+                        backend.forward(packet)?;
+                        stats.forwarded = stats.forwarded.saturating_add(1);
+                    }
+                    if drain_started.is_some() {
+                        stats.drain_packets = stats.drain_packets.saturating_add(1);
+                        if stats.drain_packets > 1024 {
+                            return Err(BackendError(
+                                "Превышен лимит завершения очереди backend".into(),
+                            ));
+                        }
+                    }
+                    stats.packets = stats.packets.saturating_add(1);
+                    stats.bytes = stats.bytes.saturating_add(len as u64);
+                    match parse(packet) {
+                        Ok(info) => {
+                            stats.parsed = stats.parsed.saturating_add(1);
+                            if !config.matches_flow(info.flow) {
+                                stats.out_of_scope = stats.out_of_scope.saturating_add(1);
+                                continue;
+                            }
+                            stats
+                                .protocols
+                                .record(zerogate_protocol::inspect(&info, packet));
+                            if let Some(streams) = streams.as_mut() {
+                                streams.observe(&info, packet, Instant::now());
+                            }
+                            if !flows.record(info.flow, info.finished, Instant::now()) {
+                                stats.flow_limit_hits = stats.flow_limit_hits.saturating_add(1);
+                            }
+                        }
+                        Err(_) => stats.unparsed = stats.unparsed.saturating_add(1),
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = backend.stop_receiving();
+    }
+    result?;
+    flows.prune(Instant::now());
+    stats.active_flows = flows.len();
+    if let Some(mut streams) = streams {
+        streams.prune(Instant::now());
+        stats.reassembly = Some(streams.stats());
+    }
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use zerogate_packet::Transport as PTransport;
+    struct Fake {
+        input: VecDeque<Vec<u8>>,
+        sent: Vec<Vec<u8>>,
+        stopped: bool,
+        fail: bool,
+    }
+    impl PacketBackend for Fake {
+        fn receive(&mut self, b: &mut [u8]) -> Result<Received, BackendError> {
+            if let Some(p) = self.input.pop_front() {
+                b[..p.len()].copy_from_slice(&p);
+                Ok(Received::Packet(p.len()))
+            } else {
+                Ok(Received::End)
+            }
+        }
+        fn forward(&mut self, p: &[u8]) -> Result<(), BackendError> {
+            if self.fail {
+                return Err(BackendError("send".into()));
+            }
+            self.sent.push(p.to_vec());
+            Ok(())
+        }
+        fn stop_receiving(&mut self) -> Result<(), BackendError> {
+            self.stopped = true;
+            Ok(())
+        }
+    }
+    fn config(mode: RunMode) -> Config {
+        Config::new("192.0.2.1".parse().unwrap(), 443, Transport::Tcp, mode, 10)
+    }
+    fn fake() -> Fake {
+        Fake {
+            input: VecDeque::from([vec![0xff, 1], vec![0x45]]),
+            sent: vec![],
+            stopped: false,
+            fail: false,
+        }
+    }
+    #[test]
+    fn exact_filter() {
+        let c = config(RunMode::Observe);
+        assert_eq!(c.filter().unwrap(),"outbound and !loopback and !impostor and ip and tcp and ip.DstAddr == 192.0.2.1 and tcp.DstPort == 443");
+    }
+    #[test]
+    fn exact_multi_target_filter_and_no_cross_product() {
+        let mut c = config(RunMode::Observe);
+        c.additional_targets.push(ScopeTarget {
+            target: "2001:db8::1".parse().unwrap(),
+            port: 53,
+            transport: Transport::Udp,
+        });
+        assert_eq!(c.filter().unwrap(), "outbound and !loopback and !impostor and ((ip and tcp and ip.DstAddr == 192.0.2.1 and tcp.DstPort == 443) or (ipv6 and udp and ipv6.DstAddr == 2001:db8::1 and udp.DstPort == 53))");
+        let flow = FlowKey {
+            source: "192.0.2.2".parse().unwrap(),
+            destination: c.target,
+            source_port: 1000,
+            destination_port: 443,
+            transport: PTransport::Tcp,
+        };
+        assert!(c.matches_flow(flow));
+        assert!(!c.matches_flow(FlowKey {
+            destination_port: 53,
+            ..flow
+        }));
+        assert!(!c.matches_flow(FlowKey {
+            transport: PTransport::Udp,
+            ..flow
+        }));
+        assert!(c.matches_flow(FlowKey {
+            destination: "2001:db8::1".parse().unwrap(),
+            destination_port: 53,
+            transport: PTransport::Udp,
+            ..flow
+        }));
+    }
+    #[test]
+    fn scope_rejects_duplicate_and_limit() {
+        let mut c = config(RunMode::Observe);
+        let duplicate = c.targets().next().unwrap();
+        c.additional_targets.push(duplicate);
+        assert!(c.validate().is_err());
+        c.additional_targets = (1..=16)
+            .map(|p| ScopeTarget {
+                target: c.target,
+                port: p,
+                transport: Transport::Tcp,
+            })
+            .collect();
+        assert!(c.validate().is_err());
+    }
+    fn http_packet(port: u16) -> Vec<u8> {
+        let body = b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n";
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&((40 + body.len()) as u16).to_be_bytes());
+        p[9] = 6;
+        p[12..16].copy_from_slice(&[192, 0, 2, 2]);
+        p[16..20].copy_from_slice(&[192, 0, 2, 1]);
+        p[20..22].copy_from_slice(&1234u16.to_be_bytes());
+        p[22..24].copy_from_slice(&port.to_be_bytes());
+        p[32] = 0x50;
+        p.extend(body);
+        p
+    }
+    #[test]
+    fn protocol_metrics_only_inside_scope() {
+        let mut m = fake();
+        m.input = VecDeque::from([http_packet(443), http_packet(80)]);
+        let original = m.input.clone();
+        let stats = pump(&mut m, &config(RunMode::Passthrough), || false).unwrap();
+        assert_eq!(stats.forwarded, 2);
+        assert_eq!(m.sent, Vec::from(original));
+        assert_eq!(stats.parsed, 2);
+        assert_eq!(stats.out_of_scope, 1);
+        assert_eq!(stats.protocols.http_requests, 1);
+        assert_eq!(stats.protocols.http_host_present, 1);
+        assert_eq!(stats.active_flows, 1);
+        assert_eq!(stats.stop_reason, StopReason::BackendEnded);
+    }
+    #[test]
+    fn reassembly_is_opt_in_and_does_not_change_forwarded_packets() {
+        fn fragment(port: u16, seq: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+            let mut p = http_packet(port);
+            p.truncate(40);
+            p[2..4].copy_from_slice(&((40 + data.len()) as u16).to_be_bytes());
+            p[24..28].copy_from_slice(&seq.to_be_bytes());
+            p[33] = flags;
+            p.extend(data);
+            p
+        }
+        let text = b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n";
+        let packets = vec![
+            fragment(443, 9, 2, b""),
+            fragment(443, 13, 16, &text[3..]),
+            fragment(443, 10, 16, &text[..3]),
+            fragment(80, 9, 2, b""),
+            fragment(80, 10, 16, text),
+        ];
+        for enabled in [false, true] {
+            let mut c = config(RunMode::Passthrough);
+            c.tcp_reassembly = enabled;
+            let mut m = fake();
+            m.input = VecDeque::from(packets.clone());
+            let s = pump(&mut m, &c, || false).unwrap();
+            assert_eq!(m.sent, packets);
+            assert_eq!(s.out_of_scope, 2);
+            assert_eq!(s.protocols.http_requests, 0);
+            if enabled {
+                let r = s.reassembly.unwrap();
+                assert_eq!(r.http_requests, 1);
+                assert_eq!(r.anchored, 1);
+            } else {
+                assert!(s.reassembly.is_none());
+            }
+        }
+    }
+    #[test]
+    fn drain_limit_stops_overactive_backend() {
+        let mut m = fake();
+        m.input = std::iter::repeat_n(vec![0xff], 1026).collect();
+        let err = pump(&mut m, &config(RunMode::Passthrough), || true).unwrap_err();
+        assert!(err.0.contains("лимит"));
+        assert!(m.stopped);
+        assert_eq!(m.sent.len(), 1025);
+    }
+    #[test]
+    fn ipv6_filter() {
+        let c = Config::new(
+            "2001:db8::1".parse().unwrap(),
+            53,
+            Transport::Udp,
+            RunMode::Observe,
+            10,
+        );
+        assert!(c
+            .filter()
+            .unwrap()
+            .contains("ipv6.DstAddr == 2001:db8::1 and udp.DstPort == 53"));
+    }
+    #[test]
+    fn rejects_special_targets_and_limits() {
+        let mut c = config(RunMode::Observe);
+        for a in [
+            "127.0.0.1",
+            "::1",
+            "224.0.0.1",
+            "::ffff:192.0.2.1",
+            "169.254.1.1",
+        ] {
+            c.target = a.parse().unwrap();
+            assert!(c.validate().is_err());
+        }
+        c = config(RunMode::Observe);
+        c.max_flows = 4097;
+        assert!(c.validate().is_err());
+    }
+    #[test]
+    fn observe_never_injects() {
+        let mut m = fake();
+        let s = pump(&mut m, &config(RunMode::Observe), || false).unwrap();
+        assert_eq!(s.packets, 2);
+        assert_eq!(s.unparsed, 2);
+        assert!(m.sent.is_empty());
+    }
+    #[test]
+    fn passthrough_bytes_even_on_bad_parse() {
+        let mut m = fake();
+        let s = pump(&mut m, &config(RunMode::Passthrough), || false).unwrap();
+        assert_eq!(s.forwarded, 2);
+        assert_eq!(m.sent, vec![vec![0xff, 1], vec![0x45]]);
+    }
+    #[test]
+    fn stop_drains() {
+        let mut m = fake();
+        let s = pump(&mut m, &config(RunMode::Passthrough), || true).unwrap();
+        assert!(m.stopped);
+        assert_eq!(s.forwarded, 2);
+        assert_eq!(s.stop_reason, StopReason::UserRequest);
+        assert_eq!(s.drain_packets, 2);
+    }
+    #[test]
+    fn forwarding_error_stops() {
+        let mut m = fake();
+        m.fail = true;
+        assert!(pump(&mut m, &config(RunMode::Passthrough), || false).is_err());
+        assert!(m.stopped);
+    }
+    #[test]
+    fn bounded_flow_tracker() {
+        let t = Instant::now();
+        let mut f = FlowTracker::new(1, Duration::from_secs(1), t);
+        let a = FlowKey {
+            source: "192.0.2.2".parse().unwrap(),
+            destination: "192.0.2.1".parse().unwrap(),
+            source_port: 1000,
+            destination_port: 443,
+            transport: PTransport::Tcp,
+        };
+        let b = FlowKey {
+            source_port: 1001,
+            ..a
+        };
+        assert!(f.record(a, false, t));
+        assert!(!f.record(b, false, t));
+        assert!(f.record(b, false, t + Duration::from_secs(2)));
+        assert!(f.record(b, true, t + Duration::from_secs(2)));
+        assert!(f.is_empty());
+    }
+    #[test]
+    fn unknown_config_field() {
+        let x="schema_version=1\ntarget='192.0.2.1'\nport=443\ntransport='tcp'\nmode='observe'\nseconds=10\nmax_flows=10\nflow_timeout_seconds=60\nextra=true";
+        assert!(toml::from_str::<Config>(x).is_err());
+    }
+}

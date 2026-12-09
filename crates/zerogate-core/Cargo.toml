@@ -1,0 +1,16 @@
+[package]
+name = "zerogate-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+zerogate-stream.workspace = true
+zerogate-packet.workspace = true
+zerogate-platform.workspace = true
+serde.workspace = true
+toml.workspace = true
+zerogate-protocol.workspace = true

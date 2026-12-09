@@ -1,0 +1,11 @@
+# Только автономная лаборатория, без живой отправки пакетов.
+schema_version = 1
+id = "lab.tcp-split"
+version = "1.0.0"
+min_engine = "0.2.0-alpha.1"
+channel = "experimental"
+protocols = ["tcp"]
+
+[[operations]]
+kind = "tcp_split"
+offset = 8
