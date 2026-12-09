@@ -835,7 +835,10 @@ mod tests {
         let dns = dns_query();
         let packet = udp_packet_v6(53000, 53, &dns);
         let info = parse(&packet).unwrap();
-        assert_eq!(info.flow.destination, "2001:db8::53".parse().unwrap());
+        assert_eq!(
+            info.flow.destination,
+            "2001:db8::53".parse::<std::net::IpAddr>().unwrap()
+        );
         assert_eq!(inspect(&info, &packet), Observation::DnsQuery);
 
         let quic_initial = [0xc0, 0, 0, 0, 1, 0, 0, 0, 1, 0x01];
