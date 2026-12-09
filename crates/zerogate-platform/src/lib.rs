@@ -230,7 +230,8 @@ pub trait PacketBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use zerogate_packet::Transport;
 
     fn key() -> FlowKey {
         FlowKey {
