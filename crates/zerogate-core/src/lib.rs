@@ -216,12 +216,21 @@ impl Config {
         self.targets().any(|t| t.matches(key))
     }
     pub fn matches_application(&self, identity: &ProcessIdentity) -> bool {
-        identity.pid != 0
-            && identity.created_at != 0
-            && self
+        if identity.pid == 0 || identity.created_at == 0 {
+            return false;
+        }
+        if self.normalized_applications.len() == self.applications.len() {
+            return self
                 .normalized_applications
                 .iter()
-                .any(|expected| expected == &identity.executable)
+                .any(|expected| expected == &identity.executable);
+        }
+        // Configs constructed programmatically (rather than Config::load) may
+        // not have the cache populated; this path is not used in the packet hot path.
+        self.applications.iter().any(|app| {
+            normalize_executable_path(&app.executable)
+                .is_ok_and(|expected| expected == identity.executable)
+        })
     }
     /// FLOW-layer filter: ограничивает сбор process metadata портами/протоколами
     /// выбранных сетевых целей. Точный IP дополнительно проверяется в user mode.
