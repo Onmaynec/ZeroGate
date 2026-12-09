@@ -213,6 +213,30 @@ impl Config {
                 .is_ok_and(|expected| expected == executable)
         })
     }
+    /// FLOW-layer filter: ограничивает сбор process metadata портами/протоколами
+    /// выбранных сетевых целей. Точный IP дополнительно проверяется в user mode.
+    pub fn flow_filter(&self) -> Result<String, String> {
+        self.validate()?;
+        let mut pairs = HashSet::new();
+        for target in self.targets() {
+            let protocol = match target.transport {
+                Transport::Tcp => 6,
+                Transport::Udp => 17,
+            };
+            pairs.insert((target.port, protocol));
+        }
+        let mut pairs = pairs.into_iter().collect::<Vec<_>>();
+        pairs.sort_unstable();
+        let clauses = pairs
+            .into_iter()
+            .map(|(port, protocol)| {
+                format!("(remotePort == {port} and protocol == {protocol})")
+            })
+            .collect::<Vec<_>>()
+            .join(" or ");
+        Ok(format!("outbound and ({clauses})"))
+    }
+
     /// Каждая цель — неделимая тройка IP, порт и транспорт.
     pub fn filter(&self) -> Result<String, String> {
         self.validate()?;
@@ -656,6 +680,20 @@ mod tests {
         let c = config(RunMode::Observe);
         assert_eq!(c.filter().unwrap(),"outbound and !loopback and !impostor and ip and tcp and ip.DstAddr == 192.0.2.1 and tcp.DstPort == 443");
     }
+    #[test]
+    fn flow_filter_is_limited_to_selected_remote_ports_and_protocols() {
+        let mut c = config(RunMode::Observe);
+        c.additional_targets.push(ScopeTarget {
+            target: "2001:db8::1".parse().unwrap(),
+            port: 53,
+            transport: Transport::Udp,
+        });
+        assert_eq!(
+            c.flow_filter().unwrap(),
+            "outbound and ((remotePort == 53 and protocol == 17) or (remotePort == 443 and protocol == 6))"
+        );
+    }
+
     #[test]
     fn exact_multi_target_filter_and_no_cross_product() {
         let mut c = config(RunMode::Observe);
