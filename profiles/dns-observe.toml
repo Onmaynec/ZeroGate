@@ -1,0 +1,8 @@
+schema_version = 1
+target = "192.0.2.53"
+port = 53
+transport = "udp"
+mode = "observe"
+seconds = 30
+max_flows = 128
+flow_timeout_seconds = 30
