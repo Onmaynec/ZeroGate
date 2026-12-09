@@ -78,4 +78,4 @@ executable = 'C:\Program Files\Vendor\browser-helper.exe'
 
 ## Автоматические проверки
 
-Unit tests покрывают нормализацию пути, запрет basename/wildcard/traversal, точное сравнение путей, endpoint reuse, PID reuse, позднее FLOW_DELETED, конфликтующие endpoint, unknown owner, переполнение, TTL и IPv4/IPv6 TCP/UDP ключи. Core tests проверяют app matched/excluded/unknown и неизменность Passthrough. CLI test проверяет offline plan без загрузки драйвера.
+Unit tests покрывают нормализацию пути, запрет basename/wildcard/traversal, точное сравнение путей, endpoint reuse, PID reuse, позднее FLOW_DELETED, конфликтующие endpoint, unknown owner, переполнение, TTL и IPv4/IPv6 TCP/UDP ключи. Windows CI дополнительно открывает текущий процесс с PROCESS_QUERY_LIMITED_INFORMATION, сверяет полный путь и FILETIME создания и проверяет отказ для искусственного FLOW timestamp до старта процесса. Core tests проверяют app matched/excluded/unknown и неизменность Passthrough. CLI test проверяет offline plan без загрузки драйвера.
