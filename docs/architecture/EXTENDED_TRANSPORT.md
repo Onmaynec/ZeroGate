@@ -14,7 +14,7 @@
 
 Compression pointers должны ссылаться назад, не выходить за границы сообщения и не образовывать чрезмерно длинную цепочку. Развёрнутое имя ограничено 255 байтами. Внутреннее содержимое имён не декодируется, не логируется и не попадает в отчёт.
 
-JSON-счётчики: `dns_queries`, `dns_responses`, `dns_errors`, `dns_truncated`. RCODE учитывается только как признак ошибки; сами ответы, IP-адреса из RDATA и доменные имена не сохраняются. DNS-over-TCP, mDNS, DoT и DoH в этом инкременте не классифицируются.
+JSON-счётчики: `dns_queries`, `dns_responses`, `dns_errors`, `dns_truncated`. RCODE учитывается только как признак ошибки; сами ответы, IP-адреса из RDATA и доменные имена не сохраняются. Текущий live-фильтр захватывает только исходящий трафик, поэтому обычные входящие ответы DNS от внешнего resolver не попадут в live-счётчики; parser-level tests отдельно проверяют структуру response. DNS-over-TCP, mDNS, DoT и DoH в этом инкременте не классифицируются.
 
 Пример профиля: `profiles/dns-observe.toml`. Он использует зарезервированный адрес документации и предназначен только для проверки конфигурации/плана. Перед живым запуском пользователь обязан указать точный адрес собственного тестового DNS-сервера.
 
@@ -29,7 +29,7 @@ JSON-счётчики: `dns_queries`, `dns_responses`, `dns_errors`, `dns_trunca
 
 Классификация структурная. ZeroGate не снимает header protection, не дешифрует payload, не проверяет Retry integrity tag и не связывает пакеты в QUIC-соединение. Short headers и неизвестные версии остаются Unknown.
 
-JSON-счётчики: `quic_candidates` (совместимый агрегат) и отдельные `quic_initial`, `quic_zero_rtt`, `quic_handshake`, `quic_retry`, `quic_version_negotiation`.
+JSON-счётчики: `quic_candidates` (совместимый агрегат) и отдельные `quic_initial`, `quic_zero_rtt`, `quic_handshake`, `quic_retry`, `quic_version_negotiation`. Они относятся только к наблюдаемому направлению: текущий live-фильтр outbound-only и не видит серверные пакеты, приходящие клиенту.
 
 ## Границы и безопасность
 
