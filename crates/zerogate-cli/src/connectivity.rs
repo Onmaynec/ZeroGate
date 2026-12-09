@@ -200,10 +200,7 @@ fn resolve(endpoint: Endpoint, budget: Duration) -> (Check, Vec<SocketAddr>) {
         let _ = tx.send(result);
     });
     if worker.is_err() {
-        return (
-            Check::new(Status::ResolutionError, started, 0),
-            Vec::new(),
-        );
+        return (Check::new(Status::ResolutionError, started, 0), Vec::new());
     }
     match rx.recv_timeout(budget.saturating_sub(started.elapsed())) {
         Ok(Ok(addrs)) if !addrs.is_empty() => (Check::new(Status::Ok, started, 1), addrs),
@@ -214,10 +211,7 @@ fn resolve(endpoint: Endpoint, budget: Duration) -> (Check, Vec<SocketAddr>) {
         Err(mpsc::RecvTimeoutError::Timeout) => {
             (Check::new(Status::Timeout, started, 1), Vec::new())
         }
-        _ => (
-            Check::new(Status::ResolutionError, started, 1),
-            Vec::new(),
-        ),
+        _ => (Check::new(Status::ResolutionError, started, 1), Vec::new()),
     }
 }
 
@@ -333,7 +327,9 @@ mod tests {
         for service in ["youtube", "discord", "telegram"] {
             let selected = endpoints(service).unwrap();
             assert_eq!(selected.len(), 2);
-            assert!(selected.iter().all(|e| e.service == service && e.port == 443));
+            assert!(selected
+                .iter()
+                .all(|e| e.service == service && e.port == 443));
         }
         assert!(endpoints("example.org").is_err());
         assert!(timeout(Some("0")).is_err());

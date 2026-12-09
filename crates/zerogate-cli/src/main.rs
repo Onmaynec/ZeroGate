@@ -214,10 +214,9 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
         "probe" if matches!(args.get(1).map(String::as_str), Some("plan" | "run")) => {
             let o = Options::parse(&args[2..], &["--service", "--timeout-ms"])?;
             let service = o.required("--service")?;
-            let endpoints =
-                connectivity::endpoints(service).map_err(|e| CliError::new(2, e))?;
-            let budget = connectivity::timeout(o.get("--timeout-ms"))
-                .map_err(|e| CliError::new(2, e))?;
+            let endpoints = connectivity::endpoints(service).map_err(|e| CliError::new(2, e))?;
+            let budget =
+                connectivity::timeout(o.get("--timeout-ms")).map_err(|e| CliError::new(2, e))?;
             if args[1] == "plan" {
                 emit(
                     o.json,
@@ -227,7 +226,9 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                         for e in &endpoints {
                             println!("{} {} {}:{}", e.service, e.component, e.host, e.port);
                         }
-                        println!("Системный resolver и TCP IPv4/IPv6; TLS/HTTP/QUIC не проверяются.");
+                        println!(
+                            "Системный resolver и TCP IPv4/IPv6; TLS/HTTP/QUIC не проверяются."
+                        );
                     },
                 );
                 return Ok(0);
@@ -246,7 +247,11 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 }
                 println!("TLS, HTTP/API, QUIC и функции сервисов не проверены.");
             });
-            Ok(if report.all_endpoints_tcp_reachable { 0 } else { 6 })
+            Ok(if report.all_endpoints_tcp_reachable {
+                0
+            } else {
+                6
+            })
         }
         "status" => {
             let o = Options::parse(&args[1..], &[])?;

@@ -263,7 +263,10 @@ fn probe_plan_is_offline_and_explicit() {
     assert_eq!(v["driver_loaded_by_probe"], false);
     assert_eq!(v["endpoints"].as_array().unwrap().len(), 6);
     assert_eq!(v["network_profile"], "system-route-v1");
-    assert!(v["not_tested"].as_array().unwrap().contains(&serde_json::json!("tls")));
+    assert!(v["not_tested"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("tls")));
     for args in [
         vec!["probe", "run"],
         vec!["probe", "run", "--service", "example.org"],
