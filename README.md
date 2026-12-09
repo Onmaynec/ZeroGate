@@ -6,7 +6,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Статус-alpha-orange)
-![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.7-blue)
+![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.8-blue)
 
 ZeroGate — открытый проект на Rust для локальной избирательной обработки сетевого трафика. Основной сценарий — прямое подключение без обязательной VPN-подписки. Альтернативные маршруты через доверенные прокси являются дополнительной функцией.
 
@@ -51,6 +51,8 @@ ZeroGate — открытый проект на Rust для локальной �
 | v1.0.0 | Stable Release |
 
 ## Текущее состояние
+
+**v0.3.0-alpha.8 — Process Identity & Endpoint Provenance**: раздельная диагностика получения пути процесса, PID 4 как наблюдаемый числовой признак (не правило идентификации), агрегированные отношения ParentEndpointId внутри одного tuple и исправление просроченной группы при новом FLOW_ESTABLISHED. На alpha.7 Passthrough 200/200 forwarded, 40 дополнительных endpoint, 40 ошибок пути и 160 ambiguous lookup. Связь с системным процессом и устранение отказа пока не подтверждены; unknown/direct сохраняется.
 
 **v0.3.0-alpha.7 — Flow Correlation & Passthrough Reliability**: безопасная корреляция повторных FLOW-событий, согласованные проверенные identity нескольких endpoint, sticky unknown при конфликте одного endpoint, диагностика причин snapshot failure и lookup miss. На alpha.6 scoped Observe прошёл IPv4/TCP стенд (80 matched / 80 excluded / 40 unknown), scoped Passthrough не прошёл attribution (200 unknown, 80 established, 40 snapshot failures), при 200/200 forwarded. Повторный live тест обязателен; исправление всех неизвестных событий не подтверждено.
 

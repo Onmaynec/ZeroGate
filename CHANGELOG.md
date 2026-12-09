@@ -1,5 +1,12 @@
 # История изменений
 
+## [0.3.0-alpha.8] — Process Identity & Endpoint Provenance
+
+- Разделены отказы QueryFullProcessImageNameW (access denied / другой код), недопустимая длина, UTF-16, нормализация и специальная строка System. Старые агрегаты сохранены; системная метка не считается EXE.
+- Добавлены наблюдения PID 4 и ParentEndpointId: отсутствие, self, видимый родитель/потомок, общий родитель или ненаблюдаемый родитель в том же tuple. Дополнительные endpoint отдельно учитывают ошибки snapshot, PID 4 и связь с наблюдаемыми endpoint. Только агрегаты, без путей и идентификаторов.
+- Просроченные группы не оживают при новом FLOW_ESTABLISHED между prune. Тесты на parent metadata, TTL, неизвестного владельца и декодирование пути. Parent metadata не изменяет решение lookup.
+- Alpha.7: Observe 80 matched/80 excluded/40 unknown; Passthrough 200 forwarded/200 unknown, 40 дополнительных endpoint, 40 snapshot_path_failed, 160 ambiguous, 40 unknown_owner. Alpha.8 — диагностический инкремент, физическая приёмка необходима.
+
 ## [0.3.0-alpha.7] — Flow Correlation & Passthrough Reliability
 
 - Повторы с одинаковой проверенной identity идемпотентны; несколько endpoint с полностью одинаковыми PID, creation time и executable допускают однозначную диагностическую identity. Любой неизвестный или конфликтующий endpoint блокирует attribution. Конфликт на одном endpoint сохраняет unknown до удаления/expiry; PID reuse и разные процессы не объединяются.
