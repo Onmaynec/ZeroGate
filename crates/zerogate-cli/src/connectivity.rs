@@ -1,8 +1,10 @@
-//! Explicit, bounded OS resolver / TCP diagnostics. No driver or application data.
+//! Explicit, bounded OS resolver / TCP / optional HTTPS diagnostics.
 use serde::Serialize;
 use std::{
-    io,
+    io::{self, Read},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs},
+    path::PathBuf,
+    process::{Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -13,6 +15,7 @@ const MAX_RESULTS: usize = 64;
 const MAX_ATTEMPTS: usize = 2;
 pub const DEFAULT_TIMEOUT_MS: u64 = 2000;
 pub const PROFILE: &str = "system-route-v1";
+pub const HTTPS_PROFILE: &str = "system-route-https-head-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Endpoint {
@@ -94,6 +97,11 @@ pub enum Status {
     NetworkError,
     Skipped,
     NotTested,
+    ToolUnavailable,
+    TlsError,
+    CertificateError,
+    HttpError,
+    Indeterminate,
 }
 
 #[derive(Debug, Serialize)]
@@ -127,7 +135,8 @@ pub struct EndpointReport {
     pub system_resolution: Check,
     pub tcp_ipv4: Check,
     pub tcp_ipv6: Check,
-    pub tls: Check,
+    pub https_ipv4: HttpsCheck,
+    pub https_ipv6: HttpsCheck,
     pub http_api: Check,
     pub quic: Check,
     pub user_function: Check,
@@ -144,6 +153,8 @@ pub struct Report {
     pub driver_loaded_by_probe: bool,
     pub strategy_changed: bool,
     pub all_endpoints_tcp_reachable: bool,
+    pub all_endpoints_https_responded: Option<bool>,
+    pub https_enabled: bool,
     pub service_functionality_verified: bool,
     pub endpoints: Vec<EndpointReport>,
 }
@@ -261,7 +272,166 @@ fn connect_family(
     Check::new(status, started, attempts)
 }
 
-fn probe_endpoint(endpoint: Endpoint, budget: Duration) -> EndpointReport {
+#[derive(Debug, Serialize)]
+pub struct HttpsCheck {
+    pub tls: Status,
+    pub http_head: Status,
+    pub http_status: Option<u16>,
+    pub elapsed_ms: u64,
+}
+
+impl HttpsCheck {
+    fn unavailable(status: Status) -> Self {
+        Self {
+            tls: status,
+            http_head: status,
+            http_status: None,
+            elapsed_ms: 0,
+        }
+    }
+}
+
+pub fn https_enabled(value: Option<&str>) -> Result<bool, &'static str> {
+    match value {
+        None | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        _ => Err("https должен быть on или off"),
+    }
+}
+
+// Only an installed system curl is used; no PATH or user-supplied executable.
+fn curl_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let path = PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join("System32")
+        .join("curl.exe");
+    #[cfg(unix)]
+    let path = PathBuf::from("/usr/bin/curl");
+    #[cfg(not(any(windows, unix)))]
+    let path = PathBuf::new();
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+fn curl_args(endpoint: Endpoint, addr: SocketAddr, budget: Duration) -> Vec<String> {
+    let address = match addr.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    let seconds = format!("{:.3}", budget.as_secs_f64());
+    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut args: Vec<String> = [
+        "--disable",
+        "--silent",
+        "--noproxy",
+        "*",
+        "--proto",
+        "=https",
+        "--http1.1",
+        "--tlsv1.2",
+        "--head",
+        "--output",
+        sink,
+        "--write-out",
+        "%{http_code}",
+        "--connect-timeout",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    args.extend([
+        seconds.clone(),
+        "--max-time".into(),
+        seconds,
+        "--resolve".into(),
+        format!("{}:{}:{address}", endpoint.host, endpoint.port),
+        format!("https://{}:{}/", endpoint.host, endpoint.port),
+    ]);
+    args
+}
+
+fn classify_https(code: Option<i32>, output: &[u8], elapsed_ms: u64) -> HttpsCheck {
+    let mut check = HttpsCheck::unavailable(Status::Indeterminate);
+    check.elapsed_ms = elapsed_ms;
+    if code == Some(0) && output.len() == 3 && output.iter().all(u8::is_ascii_digit) {
+        if let Some(status) = std::str::from_utf8(output)
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|n| (200..=599).contains(n))
+        {
+            check.tls = Status::Ok;
+            check.http_head = if status < 400 {
+                Status::Ok
+            } else {
+                Status::HttpError
+            };
+            check.http_status = Some(status);
+            return check;
+        }
+    }
+    check.tls = match code {
+        Some(28) => Status::Timeout,
+        Some(35) => Status::TlsError,
+        Some(51 | 58 | 60 | 77 | 82 | 83 | 90 | 91) => Status::CertificateError,
+        Some(1 | 2 | 4) => Status::ToolUnavailable,
+        Some(6 | 7) => Status::NetworkError,
+        _ => Status::Indeterminate,
+    };
+    check.http_head = Status::Skipped;
+    check
+}
+
+fn https_probe(endpoint: Endpoint, addr: SocketAddr, budget: Duration) -> HttpsCheck {
+    let Some(path) = curl_path() else {
+        return HttpsCheck::unavailable(Status::ToolUnavailable);
+    };
+    let started = Instant::now();
+    let mut command = Command::new(&path);
+    if let Some(directory) = path.parent() {
+        command.current_dir(directory);
+    }
+    command
+        .args(curl_args(endpoint, addr, budget))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for variable in [
+        "SSLKEYLOGFILE",
+        "QLOGDIR",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_SSL_BACKEND",
+    ] {
+        command.env_remove(variable);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return HttpsCheck::unavailable(Status::ToolUnavailable);
+    };
+    let elapsed = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut output = Vec::new();
+                if let Some(stdout) = child.stdout.take() {
+                    if stdout.take(16).read_to_end(&mut output).is_err() {
+                        return classify_https(None, &[], elapsed());
+                    }
+                }
+                return classify_https(status.code(), &output, elapsed());
+            }
+            Ok(None) if started.elapsed() < budget + Duration::from_millis(250) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return classify_https(Some(28), &[], elapsed());
+            }
+        }
+    }
+}
+
+fn probe_endpoint(endpoint: Endpoint, budget: Duration, https: bool) -> EndpointReport {
     let (system_resolution, addrs) = resolve(endpoint, budget);
     let family = |ipv6| {
         if system_resolution.status != Status::Ok {
@@ -273,19 +443,34 @@ fn probe_endpoint(endpoint: Endpoint, budget: Duration) -> EndpointReport {
     };
     let tcp_ipv4 = family(false);
     let tcp_ipv6 = family(true);
+    let probe = |ipv6| {
+        if !https {
+            return HttpsCheck::unavailable(Status::NotTested);
+        }
+        if system_resolution.status != Status::Ok {
+            return HttpsCheck::unavailable(Status::Skipped);
+        }
+        match addrs.iter().find(|addr| addr.is_ipv6() == ipv6) {
+            Some(addr) => https_probe(endpoint, *addr, budget),
+            None => HttpsCheck::unavailable(Status::NoAddressForFamily),
+        }
+    };
+    let https_ipv4 = probe(false);
+    let https_ipv6 = probe(true);
     EndpointReport {
         endpoint,
         system_resolution,
         tcp_ipv4,
         tcp_ipv6,
-        tls: Check::skipped(Status::NotTested),
+        https_ipv4,
+        https_ipv6,
         http_api: Check::skipped(Status::NotTested),
         quic: Check::skipped(Status::NotTested),
         user_function: Check::skipped(Status::NotTested),
     }
 }
 
-pub fn run(endpoints: &[Endpoint], budget: Duration, version: &'static str) -> Report {
+pub fn run(endpoints: &[Endpoint], budget: Duration, version: &'static str, https: bool) -> Report {
     let started = Instant::now();
     let started_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -295,23 +480,31 @@ pub fn run(endpoints: &[Endpoint], budget: Duration, version: &'static str) -> R
     let endpoints: Vec<_> = endpoints
         .iter()
         .copied()
-        .map(|endpoint| probe_endpoint(endpoint, budget))
+        .map(|endpoint| probe_endpoint(endpoint, budget, https))
         .collect();
     let all_endpoints_tcp_reachable = !endpoints.is_empty()
         && endpoints.iter().all(|e| {
             e.system_resolution.status == Status::Ok
                 && (e.tcp_ipv4.status == Status::Ok || e.tcp_ipv6.status == Status::Ok)
         });
+    let all_endpoints_https_responded = https.then(|| {
+        !endpoints.is_empty()
+            && endpoints
+                .iter()
+                .all(|e| e.https_ipv4.http_status.is_some() || e.https_ipv6.http_status.is_some())
+    });
     Report {
-        schema_version: 1,
+        schema_version: 2,
         version,
-        network_profile: PROFILE,
+        network_profile: if https { HTTPS_PROFILE } else { PROFILE },
         started_unix_ms,
         timeout_ms: budget.as_millis() as u64,
         elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         driver_loaded_by_probe: false,
         strategy_changed: false,
         all_endpoints_tcp_reachable,
+        all_endpoints_https_responded,
+        https_enabled: https,
         service_functionality_verified: false,
         endpoints,
     }
@@ -320,6 +513,48 @@ pub fn run(endpoints: &[Endpoint], budget: Duration, version: &'static str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_classification_is_conservative() {
+        let ok = classify_https(Some(0), b"204", 20);
+        assert_eq!(ok.tls, Status::Ok);
+        assert_eq!(ok.http_head, Status::Ok);
+        assert_eq!(ok.http_status, Some(204));
+        let forbidden = classify_https(Some(0), b"403", 20);
+        assert_eq!(forbidden.tls, Status::Ok);
+        assert_eq!(forbidden.http_head, Status::HttpError);
+        assert_eq!(forbidden.http_status, Some(403));
+        assert_eq!(
+            classify_https(Some(60), b"200", 20).tls,
+            Status::CertificateError
+        );
+        assert_eq!(classify_https(Some(35), b"000", 20).tls, Status::TlsError);
+        assert_eq!(classify_https(Some(28), b"000", 20).tls, Status::Timeout);
+        assert_eq!(
+            classify_https(Some(0), b"000", 20).tls,
+            Status::Indeterminate
+        );
+        assert_eq!(classify_https(Some(0), b"200extra", 20).http_status, None);
+    }
+
+    #[test]
+    fn https_arguments_are_fixed_and_no_redirects_or_insecure_mode() {
+        let endpoint = endpoints("discord").unwrap()[0];
+        let args = curl_args(
+            endpoint,
+            "[2606:4700::1]:443".parse().unwrap(),
+            Duration::from_millis(500),
+        );
+        assert_eq!(args[0], "--disable");
+        assert!(args.contains(&"--head".to_string()));
+        assert!(args.contains(&"discord.com:443:[2606:4700::1]".to_string()));
+        assert!(args.contains(&"https://discord.com:443/".to_string()));
+        assert!(!args.contains(&"--insecure".to_string()));
+        assert!(!args.contains(&"--location".to_string()));
+        assert!(!https_enabled(None).unwrap());
+        assert!(https_enabled(Some("on")).unwrap());
+        assert!(https_enabled(Some("true")).is_err());
+    }
 
     #[test]
     fn presets_are_closed_and_timeout_is_bounded() {

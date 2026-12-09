@@ -332,3 +332,8 @@ Issue #5: ограниченная SYN-anchored DNS-over-TCP диагности�
 ### Инкремент v0.3.0-alpha.4
 
 FR-009: opt-in диагностика системного resolver и TCP/443 по IPv4/IPv6. Фиксированные endpoint, раздельные статусы, JSON-отчёт с версией и временем. TLS/HTTP/API/QUIC и пользовательские функции остаются not_tested; [контракт и ограничения](architecture/SERVICE_DIAGNOSTICS.md).
+
+
+### Инкремент v0.3.0-alpha.5
+
+FR-009: явный HTTPS HEAD opt-in, TLS verification и отдельные IPv4/IPv6 статусы через системный curl. Schema 2, без редиректов, содержимого и учётных данных. HTTP API, QUIC, сравнение отчётов отдельной командой и функциональная приёмка остаются открытыми.
