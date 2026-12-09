@@ -47,7 +47,9 @@ pub struct ProcessIdentity {
 pub fn normalize_executable_path(value: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
-        return Err("Путь приложения пустой, слишком длинный или содержит управляющие символы".into());
+        return Err(
+            "Путь приложения пустой, слишком длинный или содержит управляющие символы".into(),
+        );
     }
     let mut path = value.replace('/', "\\");
     if path.to_ascii_lowercase().starts_with(r"\\?\unc\") {
@@ -60,13 +62,13 @@ pub fn normalize_executable_path(value: &str) -> Result<String, String> {
     }
 
     let bytes = path.as_bytes();
-    let drive = bytes.len() >= 4
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && bytes[2] == b'\\';
+    let drive =
+        bytes.len() >= 4 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
     let unc = path.starts_with(r"\\") && !path.starts_with(r"\\.\");
     if !drive && !unc {
-        return Err("Нужен абсолютный Windows-путь к EXE (C:\\... или \\\\server\\share\\...)".into());
+        return Err(
+            "Нужен абсолютный Windows-путь к EXE (C:\\... или \\\\server\\share\\...)".into(),
+        );
     }
 
     let parts: Vec<&str> = if drive {
@@ -178,9 +180,7 @@ impl ProcessFlowTable {
             group.overflow = true;
             return false;
         }
-        group
-            .owners
-            .insert(endpoint_id, EndpointOwner { identity });
+        group.owners.insert(endpoint_id, EndpointOwner { identity });
         true
     }
 
@@ -290,7 +290,15 @@ mod tests {
         let owner = identity(120, 100, r"C:\Apps\browser.exe");
         assert!(table.established(key(), 900, Some(owner.clone()), now));
         assert_eq!(table.lookup(key(), now), Some(owner));
-        assert!(table.lookup(FlowKey { destination_port: 80, ..key() }, now).is_none());
+        assert!(table
+            .lookup(
+                FlowKey {
+                    destination_port: 80,
+                    ..key()
+                },
+                now
+            )
+            .is_none());
         assert!(table.deleted(key(), 900, now));
         assert!(table.is_empty());
     }
@@ -353,7 +361,12 @@ mod tests {
         let mut table = ProcessFlowTable::new(1, Duration::from_secs(2), now);
         assert!(table.established(key(), 1, Some(identity(1, 1, r"C:\a.exe")), now));
         for endpoint in 2..=10 {
-            let _ = table.established(key(), endpoint, Some(identity(endpoint as u32, endpoint, r"C:\b.exe")), now);
+            let _ = table.established(
+                key(),
+                endpoint,
+                Some(identity(endpoint as u32, endpoint, r"C:\b.exe")),
+                now,
+            );
         }
         assert!(table.lookup(key(), now).is_none());
         table.prune(now + Duration::from_secs(3));
