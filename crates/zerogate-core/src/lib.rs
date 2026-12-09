@@ -265,7 +265,16 @@ pub struct ProtocolStats {
     pub tls_client_hellos: u64,
     pub tls_sni_present: u64,
     pub tls_ech_present: u64,
+    pub dns_queries: u64,
+    pub dns_responses: u64,
+    pub dns_errors: u64,
+    pub dns_truncated: u64,
     pub quic_candidates: u64,
+    pub quic_initial: u64,
+    pub quic_zero_rtt: u64,
+    pub quic_handshake: u64,
+    pub quic_retry: u64,
+    pub quic_version_negotiation: u64,
     pub incomplete: u64,
     pub malformed: u64,
     pub unknown: u64,
@@ -293,7 +302,36 @@ impl ProtocolStats {
                     inc(&mut self.tls_ech_present);
                 }
             }
-            QuicLongHeader => inc(&mut self.quic_candidates),
+            DnsQuery => inc(&mut self.dns_queries),
+            DnsResponse { rcode, truncated } => {
+                inc(&mut self.dns_responses);
+                if rcode != 0 {
+                    inc(&mut self.dns_errors);
+                }
+                if truncated {
+                    inc(&mut self.dns_truncated);
+                }
+            }
+            QuicInitial => {
+                inc(&mut self.quic_candidates);
+                inc(&mut self.quic_initial);
+            }
+            QuicZeroRtt => {
+                inc(&mut self.quic_candidates);
+                inc(&mut self.quic_zero_rtt);
+            }
+            QuicHandshake => {
+                inc(&mut self.quic_candidates);
+                inc(&mut self.quic_handshake);
+            }
+            QuicRetry => {
+                inc(&mut self.quic_candidates);
+                inc(&mut self.quic_retry);
+            }
+            QuicVersionNegotiation => {
+                inc(&mut self.quic_candidates);
+                inc(&mut self.quic_version_negotiation);
+            }
             Incomplete => inc(&mut self.incomplete),
             Malformed => inc(&mut self.malformed),
             Unknown => inc(&mut self.unknown),
@@ -541,6 +579,28 @@ mod tests {
         p.extend(body);
         p
     }
+    fn dns_packet(flags: u16) -> Vec<u8> {
+        let mut dns = vec![0x12, 0x34];
+        dns.extend(flags.to_be_bytes());
+        dns.extend([0, 1, 0, 0, 0, 0, 0, 0]);
+        dns.extend([7]);
+        dns.extend(b"example");
+        dns.extend([3]);
+        dns.extend(b"com");
+        dns.extend([0, 0, 1, 0, 1]);
+        let mut packet = vec![0; 28 + dns.len()];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&((28 + dns.len()) as u16).to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[192, 0, 2, 2]);
+        packet[16..20].copy_from_slice(&[192, 0, 2, 1]);
+        packet[20..22].copy_from_slice(&53000u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + dns.len()) as u16).to_be_bytes());
+        packet[28..].copy_from_slice(&dns);
+        packet
+    }
+
     #[test]
     fn protocol_metrics_only_inside_scope() {
         let mut m = fake();
@@ -556,6 +616,38 @@ mod tests {
         assert_eq!(stats.active_flows, 1);
         assert_eq!(stats.stop_reason, StopReason::BackendEnded);
     }
+    #[test]
+    fn dns_metrics_and_udp_flow_tracking_are_scoped() {
+        let mut c = Config::new(
+            "192.0.2.1".parse().unwrap(),
+            53,
+            Transport::Udp,
+            RunMode::Observe,
+            10,
+        );
+        let mut m = fake();
+        m.input = VecDeque::from([
+            dns_packet(0x0100),
+            dns_packet(0x8183),
+            dns_packet(0x8380),
+            http_packet(443),
+        ]);
+        let s = pump(&mut m, &c, || false).unwrap();
+        assert_eq!(s.protocols.dns_queries, 1);
+        assert_eq!(s.protocols.dns_responses, 2);
+        assert_eq!(s.protocols.dns_errors, 1);
+        assert_eq!(s.protocols.dns_truncated, 1);
+        assert_eq!(s.out_of_scope, 1);
+        assert_eq!(s.active_flows, 1);
+        assert_eq!(s.protocols.quic_candidates, 0);
+        c.mode = RunMode::Passthrough;
+        let mut m = fake();
+        m.input = VecDeque::from([dns_packet(0x0100)]);
+        let s = pump(&mut m, &c, || false).unwrap();
+        assert_eq!(s.forwarded, 1);
+        assert_eq!(m.sent, vec![dns_packet(0x0100)]);
+    }
+
     #[test]
     fn reassembly_is_opt_in_and_does_not_change_forwarded_packets() {
         fn fragment(port: u16, seq: u32, flags: u8, data: &[u8]) -> Vec<u8> {
