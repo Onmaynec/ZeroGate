@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, process::ExitCode};
 use zerogate_core::{Config, RunMode, Transport};
 use zerogate_strategy::{Protocol, Strategy};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = r#"ZeroGate — Extended Transport (alpha)
+const HELP: &str = r#"ZeroGate — Process-aware Network Scope (alpha)
 
 Использование:
   zerogate --version
@@ -21,6 +21,15 @@ const HELP: &str = r#"ZeroGate — Extended Transport (alpha)
                [--mode observe|passthrough] [--seconds 1..3600]
                [--strategy ФАЙЛ] [--driver-dir ПУТЬ] [--json]
   zerogate run --config ФАЙЛ [--strategy ФАЙЛ] [--driver-dir ПУТЬ] [--json]
+
+Для app scope задайте в TOML один или несколько блоков:
+  [[applications]]
+  executable = 'C:\Program Files\Vendor\app.exe'
+
+Указывайте полный абсолютный путь к .exe. Basename и wildcard запрещены.
+Сопоставление использует WinDivert FLOW events, PID + creation time и 5-tuple.
+Неоднозначная или отсутствующая identity считается unknown и не включается
+в app-scoped диагностику. Пакеты при этом остаются direct/passthrough.
 
 Режим observe только наблюдает. Passthrough перехватывает и возвращает
 байты без изменения. Обход DPI в этой версии ещё не реализован в живом режиме.
@@ -251,13 +260,24 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let strategy = selected_strategy(&o, &c, false)?;
             let filter = c.filter().map_err(|e| CliError::new(3, e))?;
             let targets = c.targets().collect::<Vec<_>>();
+            let process_scope_enabled = !c.applications.is_empty();
+            let process_flow_filter = if process_scope_enabled {
+                Some(c.flow_filter().map_err(|e| CliError::new(3, e))?)
+            } else {
+                None
+            };
+            let application_targets = c
+                .applications
+                .iter()
+                .map(|app| app.executable.as_str())
+                .collect::<Vec<_>>();
             let operation = strategy.as_ref().map_or("direct", |s| s.operation_name());
             let live_allowed = strategy.as_ref().is_none_or(|s| s.live_allowed());
             emit(
                 o.json,
-                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"driver_loaded":false}),
+                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"process_scope_enabled":process_scope_enabled,"process_flow_filter":process_flow_filter,"application_targets":application_targets,"unknown_process_policy":"direct","driver_loaded":false}),
                 || {
-                    println!("План (без загрузки драйвера): {:?}, целей: {}\nФильтр: {filter}\nОперация: {operation}; живой режим разрешён схемой: {live_allowed}",c.mode,targets.len());
+                    println!("План (без загрузки драйвера): {:?}, целей: {}\nФильтр пакетов: {filter}\nApp scope: {}; FLOW filter: {}\nОперация: {operation}; живой режим разрешён схемой: {live_allowed}",c.mode,targets.len(),if process_scope_enabled{"включён"}else{"выключен"},process_flow_filter.as_deref().unwrap_or("не требуется"));
                 },
             );
             Ok(0)
@@ -327,6 +347,17 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 || {
                     println!("Перехват остановлен. Пакеты: {}; байты: {}; отправлено: {}; разобрано: {}; не разобрано: {}; активные потоки: {}; лимит потоков: {}",s.packets,s.bytes,s.forwarded,s.parsed,s.unparsed,s.active_flows,s.flow_limit_hits);
                     println!("HTTP: {}; TLS ClientHello: {}; DNS: запросы {}, ответы {}, ошибки {}, truncated {}; QUIC: кандидаты {}, Initial {}, 0-RTT {}, Handshake {}, Retry {}, VN {}; вне области: {}; остановка: {:?}",s.protocols.http_requests,s.protocols.tls_client_hellos,s.protocols.dns_queries,s.protocols.dns_responses,s.protocols.dns_errors,s.protocols.dns_truncated,s.protocols.quic_candidates,s.protocols.quic_initial,s.protocols.quic_zero_rtt,s.protocols.quic_handshake,s.protocols.quic_retry,s.protocols.quic_version_negotiation,s.out_of_scope,s.stop_reason);
+                    println!(
+                        "App scope: {}; совпадения {}; исключено {}; unknown {}",
+                        if s.application_scope_enabled {
+                            "включён"
+                        } else {
+                            "выключен"
+                        },
+                        s.app_scope_matched,
+                        s.app_scope_excluded,
+                        s.app_scope_unknown
+                    );
                     if let Some(r) = &s.reassembly {
                         println!(
                             "TCP-префиксы: HTTP {}; TLS {}; конфликты {}; лимит потоков {}",

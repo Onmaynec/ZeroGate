@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 use zerogate_packet::{parse, FlowKey, MAX_PACKET_SIZE};
-use zerogate_platform::{BackendError, Mode, PacketBackend, Received};
+use zerogate_platform::{
+    normalize_executable_path, BackendError, Mode, PacketBackend, ProcessIdentity, Received,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +93,13 @@ impl ScopeTarget {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationTarget {
+    /// Полный абсолютный Windows-путь к EXE; basename и wildcard запрещены.
+    pub executable: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -107,6 +116,12 @@ pub struct Config {
     /// Диагностика начального TCP-префикса в оперативной памяти.
     #[serde(default)]
     pub tcp_reassembly: bool,
+    /// Пустой список сохраняет прежний режим без app-фильтра.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applications: Vec<ApplicationTarget>,
+    /// Pre-normalized allowlist; never serialized or accepted from TOML.
+    #[serde(skip)]
+    normalized_applications: Vec<String>,
 }
 impl Config {
     pub fn new(
@@ -127,6 +142,8 @@ impl Config {
             flow_timeout_seconds: 60,
             additional_targets: Vec::new(),
             tcp_reassembly: false,
+            applications: Vec::new(),
+            normalized_applications: Vec::new(),
         }
     }
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -141,8 +158,13 @@ impl Config {
             return Err("Конфигурация больше 64 КиБ".into());
         }
         let text = std::str::from_utf8(&bytes).map_err(|_| "Конфигурация должна быть UTF-8")?;
-        let config: Self = toml::from_str(text).map_err(|e| format!("Ошибка TOML: {e}"))?;
+        let mut config: Self = toml::from_str(text).map_err(|e| format!("Ошибка TOML: {e}"))?;
         config.validate()?;
+        config.normalized_applications = config
+            .applications
+            .iter()
+            .map(|app| normalize_executable_path(&app.executable))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(config)
     }
     pub fn validate(&self) -> Result<(), String> {
@@ -151,6 +173,18 @@ impl Config {
         }
         if self.additional_targets.len() >= 16 {
             return Err("Не более 16 целей".into());
+        }
+        if self.applications.len() > 32 {
+            return Err("Не более 32 приложений в allowlist".into());
+        }
+        let mut app_paths = HashSet::new();
+        for app in &self.applications {
+            let normalized = normalize_executable_path(&app.executable)?;
+            if !app_paths.insert(normalized) {
+                return Err(
+                    "Повтор приложения в allowlist (пути сравниваются без учёта регистра)".into(),
+                );
+            }
         }
         let mut seen = HashSet::new();
         for target in self.targets() {
@@ -181,6 +215,45 @@ impl Config {
     pub fn matches_flow(&self, key: FlowKey) -> bool {
         self.targets().any(|t| t.matches(key))
     }
+    pub fn matches_application(&self, identity: &ProcessIdentity) -> bool {
+        if identity.pid == 0 || identity.created_at == 0 {
+            return false;
+        }
+        if self.normalized_applications.len() == self.applications.len() {
+            return self
+                .normalized_applications
+                .iter()
+                .any(|expected| expected == identity.executable.as_ref());
+        }
+        // Configs constructed programmatically (rather than Config::load) may
+        // not have the cache populated; this path is not used in the packet hot path.
+        self.applications.iter().any(|app| {
+            normalize_executable_path(&app.executable)
+                .is_ok_and(|expected| expected == identity.executable.as_ref())
+        })
+    }
+    /// FLOW-layer filter: ограничивает сбор process metadata портами/протоколами
+    /// выбранных сетевых целей. Точный IP дополнительно проверяется в user mode.
+    pub fn flow_filter(&self) -> Result<String, String> {
+        self.validate()?;
+        let mut pairs = HashSet::new();
+        for target in self.targets() {
+            let protocol = match target.transport {
+                Transport::Tcp => 6,
+                Transport::Udp => 17,
+            };
+            pairs.insert((target.port, protocol));
+        }
+        let mut pairs = pairs.into_iter().collect::<Vec<_>>();
+        pairs.sort_unstable();
+        let clauses = pairs
+            .into_iter()
+            .map(|(port, protocol)| format!("(remotePort == {port} and protocol == {protocol})"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        Ok(format!("({clauses})"))
+    }
+
     /// Каждая цель — неделимая тройка IP, порт и транспорт.
     pub fn filter(&self) -> Result<String, String> {
         self.validate()?;
@@ -349,6 +422,10 @@ pub struct Stats {
     pub flow_limit_hits: u64,
     pub active_flows: usize,
     pub out_of_scope: u64,
+    pub application_scope_enabled: bool,
+    pub app_scope_matched: u64,
+    pub app_scope_excluded: u64,
+    pub app_scope_unknown: u64,
     pub protocols: ProtocolStats,
     pub stop_reason: StopReason,
     pub drain_packets: u64,
@@ -378,7 +455,10 @@ pub fn pump<B: PacketBackend>(
             started,
         )
     });
-    let mut stats = Stats::default();
+    let mut stats = Stats {
+        application_scope_enabled: !config.applications.is_empty(),
+        ..Stats::default()
+    };
     let mut drain_started: Option<Instant> = None;
     let result = (|| {
         loop {
@@ -440,6 +520,24 @@ pub fn pump<B: PacketBackend>(
                                 stats.out_of_scope = stats.out_of_scope.saturating_add(1);
                                 continue;
                             }
+                            if !config.applications.is_empty() {
+                                match backend.process_identity(info.flow) {
+                                    Some(identity) if config.matches_application(&identity) => {
+                                        stats.app_scope_matched =
+                                            stats.app_scope_matched.saturating_add(1);
+                                    }
+                                    Some(_) => {
+                                        stats.app_scope_excluded =
+                                            stats.app_scope_excluded.saturating_add(1);
+                                        continue;
+                                    }
+                                    None => {
+                                        stats.app_scope_unknown =
+                                            stats.app_scope_unknown.saturating_add(1);
+                                        continue;
+                                    }
+                                }
+                            }
                             stats
                                 .protocols
                                 .record(zerogate_protocol::inspect(&info, packet));
@@ -480,6 +578,7 @@ mod tests {
         sent: Vec<Vec<u8>>,
         stopped: bool,
         fail: bool,
+        identity: Option<ProcessIdentity>,
     }
     impl PacketBackend for Fake {
         fn receive(&mut self, b: &mut [u8]) -> Result<Received, BackendError> {
@@ -497,6 +596,9 @@ mod tests {
             self.sent.push(p.to_vec());
             Ok(())
         }
+        fn process_identity(&mut self, _flow: FlowKey) -> Option<ProcessIdentity> {
+            self.identity.clone()
+        }
         fn stop_receiving(&mut self) -> Result<(), BackendError> {
             self.stopped = true;
             Ok(())
@@ -511,13 +613,112 @@ mod tests {
             sent: vec![],
             stopped: false,
             fail: false,
+            identity: None,
         }
     }
+    #[test]
+    fn application_scope_requires_absolute_exact_executable_paths() {
+        let mut c = config(RunMode::Observe);
+        c.applications.push(ApplicationTarget {
+            executable: r"C:\Program Files\Browser\browser.exe".into(),
+        });
+        c.validate().unwrap();
+        let matching = ProcessIdentity {
+            pid: 42,
+            created_at: 100,
+            executable: normalize_executable_path(r"c:\program files\browser\BROWSER.EXE")
+                .unwrap()
+                .into(),
+        };
+        assert!(c.matches_application(&matching));
+        let other = ProcessIdentity {
+            executable: normalize_executable_path(r"C:\Program Files\Browser\helper.exe")
+                .unwrap()
+                .into(),
+            ..matching.clone()
+        };
+        assert!(!c.matches_application(&other));
+        assert!(normalize_executable_path("browser.exe").is_err());
+        c.applications.push(ApplicationTarget {
+            executable: r"c:\PROGRAM FILES\BROWSER\browser.exe".into(),
+        });
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn application_scope_fails_open_for_unknown_or_unselected_processes() {
+        let mut c = config(RunMode::Passthrough);
+        c.applications.push(ApplicationTarget {
+            executable: r"C:\Apps\selected.exe".into(),
+        });
+        let packet = http_packet(443);
+        let mut m = fake();
+        m.input = VecDeque::from([packet.clone()]);
+        m.identity = Some(ProcessIdentity {
+            pid: 100,
+            created_at: 1,
+            executable: normalize_executable_path(r"C:\Apps\other.exe")
+                .unwrap()
+                .into(),
+        });
+        let stats = pump(&mut m, &c, || false).unwrap();
+        assert_eq!(stats.forwarded, 1);
+        assert_eq!(m.sent, vec![packet.clone()]);
+        assert_eq!(stats.app_scope_excluded, 1);
+        assert_eq!(stats.app_scope_matched, 0);
+        assert_eq!(stats.protocols.http_requests, 0);
+
+        let mut m = fake();
+        m.input = VecDeque::from([packet.clone()]);
+        let stats = pump(&mut m, &c, || false).unwrap();
+        assert_eq!(stats.forwarded, 1);
+        assert_eq!(m.sent, vec![packet]);
+        assert_eq!(stats.app_scope_unknown, 1);
+        assert_eq!(stats.protocols.http_requests, 0);
+    }
+
+    #[test]
+    fn selected_application_is_the_only_one_included_in_protocol_metrics() {
+        let mut c = config(RunMode::Observe);
+        c.applications.push(ApplicationTarget {
+            executable: r"C:\Apps\browser.exe".into(),
+        });
+        let mut m = fake();
+        m.input = VecDeque::from([http_packet(443)]);
+        m.identity = Some(ProcessIdentity {
+            pid: 101,
+            created_at: 200,
+            executable: normalize_executable_path(r"c:\apps\BROWSER.exe")
+                .unwrap()
+                .into(),
+        });
+        let stats = pump(&mut m, &c, || false).unwrap();
+        assert!(stats.application_scope_enabled);
+        assert_eq!(stats.app_scope_matched, 1);
+        assert_eq!(stats.app_scope_excluded, 0);
+        assert_eq!(stats.app_scope_unknown, 0);
+        assert_eq!(stats.protocols.http_requests, 1);
+    }
+
     #[test]
     fn exact_filter() {
         let c = config(RunMode::Observe);
         assert_eq!(c.filter().unwrap(),"outbound and !loopback and !impostor and ip and tcp and ip.DstAddr == 192.0.2.1 and tcp.DstPort == 443");
     }
+    #[test]
+    fn flow_filter_is_limited_to_selected_remote_ports_and_protocols() {
+        let mut c = config(RunMode::Observe);
+        c.additional_targets.push(ScopeTarget {
+            target: "2001:db8::1".parse().unwrap(),
+            port: 53,
+            transport: Transport::Udp,
+        });
+        assert_eq!(
+            c.flow_filter().unwrap(),
+            "((remotePort == 53 and protocol == 17) or (remotePort == 443 and protocol == 6))"
+        );
+    }
+
     #[test]
     fn exact_multi_target_filter_and_no_cross_product() {
         let mut c = config(RunMode::Observe);

@@ -1,5 +1,15 @@
 # История изменений
 
+## [0.3.0-alpha.2] — Process-aware Network Scope
+
+- Добавлен Windows WinDivert FLOW collector, запускаемый только при непустом списке приложений. FLOW filter ограничен исходящими remotePort/protocol из профиля; точные IP/порт/transport повторно проверяются в user mode.
+- Добавлена идентичность процесса: PID, FILETIME создания и нормализованный абсолютный путь EXE. Сопоставление использует timestamp FLOW event и QPC→FILETIME проверку против PID reuse.
+- Добавлена ограниченная таблица 5-tuple → endpoint → process identity с endpoint-guarded delete, TTL, лимитами и fail-open при unknown/ambiguous/overflow.
+- Добавлен TOML allowlist до 32 приложений, offline config plan, пример `profiles/app-observe.toml` и раздельные метрики matched/excluded/unknown.
+- Добавлены unit/integration tests на path validation, PID/endpoint reuse, late delete, ambiguous tuple, capacity, TTL, IPv4/IPv6, CLI plan и неизменность Passthrough.
+- App scope пока ограничивает диагностику и будущий контекст стратегии; он не блокирует и не перенаправляет приложения. Existing flows, первый пакет до FLOW event и shared/inherited sockets могут оставаться unknown.
+- Реальная приёмка WinDivert на Windows 10/11 не выполнена. CI и cross-build не заменяют испытания с многопроцессными приложениями.
+
 ## [0.3.0-alpha.1] — Extended Transport
 
 - Добавлена структурная диагностика DNS поверх UDP/53: запросы, ответы, RCODE, TC, ограниченные секции и безопасная обработка обратных compression pointers.
