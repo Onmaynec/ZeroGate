@@ -617,6 +617,20 @@ mod tests {
         assert_eq!(stats.stop_reason, StopReason::BackendEnded);
     }
     #[test]
+    fn quic_metrics_keep_aggregate_and_type_breakdown() {
+        let mut stats = ProtocolStats::default();
+        stats.record(zerogate_protocol::Observation::QuicInitial);
+        stats.record(zerogate_protocol::Observation::QuicRetry);
+        stats.record(zerogate_protocol::Observation::QuicVersionNegotiation);
+        assert_eq!(stats.quic_candidates, 3);
+        assert_eq!(stats.quic_initial, 1);
+        assert_eq!(stats.quic_retry, 1);
+        assert_eq!(stats.quic_version_negotiation, 1);
+        assert_eq!(stats.quic_zero_rtt, 0);
+        assert_eq!(stats.quic_handshake, 0);
+    }
+
+    #[test]
     fn dns_metrics_and_udp_flow_tracking_are_scoped() {
         let mut c = Config::new(
             "192.0.2.1".parse().unwrap(),
