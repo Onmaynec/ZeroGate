@@ -748,3 +748,104 @@ pub fn run(config: &Config, dir: &Path) -> Result<Stats, BackendError> {
     let mut native = Native::open(config, dir)?;
     pump(&mut native, config, || STOP.load(Ordering::Relaxed))
 }
+
+#[cfg(test)]
+mod process_flow_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn write_host_order_ipv6(target: &mut [u8], offset: usize, address: Ipv6Addr) {
+        let octets = address.octets();
+        for index in 0..4 {
+            let start = index * 4;
+            let word = u32::from_be_bytes(octets[start..start + 4].try_into().unwrap());
+            target[offset + start..offset + start + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn flow_address() -> Address {
+        let mut address = Address {
+            stamp: 1234,
+            flags: 2 | (1 << 8) | (1 << 17),
+            reserved: 0,
+            details: [0; 64],
+        };
+        address.details[0..8].copy_from_slice(&900u64.to_le_bytes());
+        address.details[8..16].copy_from_slice(&700u64.to_le_bytes());
+        address.details[16..20].copy_from_slice(&42u32.to_le_bytes());
+        write_host_order_ipv6(
+            &mut address.details,
+            20,
+            Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped(),
+        );
+        write_host_order_ipv6(
+            &mut address.details,
+            36,
+            Ipv4Addr::new(198, 51, 100, 20).to_ipv6_mapped(),
+        );
+        address.details[52..54].copy_from_slice(&51000u16.to_le_bytes());
+        address.details[54..56].copy_from_slice(&443u16.to_le_bytes());
+        address.details[56] = 6;
+        address
+    }
+
+    #[test]
+    fn flow_address_maps_ipv4_and_host_order_ports_to_packet_tuple() {
+        let address = flow_address();
+        let (endpoint, pid, key) = flow_key_from_address(&address).unwrap();
+        assert_eq!(endpoint, 900);
+        assert_eq!(pid, 42);
+        assert_eq!(
+            key,
+            FlowKey {
+                source: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                destination: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+                source_port: 51000,
+                destination_port: 443,
+                transport: PacketTransport::Tcp,
+            }
+        );
+    }
+
+    #[test]
+    fn flow_address_preserves_native_ipv6_and_udp() {
+        let mut address = flow_address();
+        write_host_order_ipv6(
+            &mut address.details,
+            20,
+            "2001:db8::10".parse::<Ipv6Addr>().unwrap(),
+        );
+        write_host_order_ipv6(
+            &mut address.details,
+            36,
+            "2001:db8::20".parse::<Ipv6Addr>().unwrap(),
+        );
+        address.details[56] = 17;
+        let (_, _, key) = flow_key_from_address(&address).unwrap();
+        assert_eq!(key.source, "2001:db8::10".parse::<IpAddr>().unwrap());
+        assert_eq!(key.destination, "2001:db8::20".parse::<IpAddr>().unwrap());
+        assert_eq!(key.transport, PacketTransport::Udp);
+    }
+
+    #[test]
+    fn flow_address_rejects_inbound_and_unsupported_protocols() {
+        let mut address = flow_address();
+        address.flags &= !(1 << 17);
+        assert!(flow_key_from_address(&address).is_none());
+        address.flags |= 1 << 17;
+        address.details[56] = 1;
+        assert!(flow_key_from_address(&address).is_none());
+    }
+
+    #[test]
+    fn qpc_event_clock_conversion_is_bounded() {
+        let clock = EventClock {
+            qpc_base: 100,
+            frequency: 10_000_000,
+            filetime_base: 1_000,
+        };
+        assert_eq!(clock.filetime_at(5_000_100), Some(5_001_000));
+        assert_eq!(clock.filetime_at(99), None);
+    }
+}
+
