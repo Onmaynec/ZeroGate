@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zerogate_core::{pump, Config, RunMode, Stats};
-use zerogate_packet::{parse, FlowKey, Transport as PacketTransport};
+use zerogate_packet::{FlowKey, Transport as PacketTransport};
 use zerogate_platform::{
     normalize_executable_path, BackendError, PacketBackend, ProcessFlowTable, ProcessIdentity,
     Received,
@@ -494,11 +494,10 @@ impl FlowMonitor {
         })
     }
 
-    fn identity_for_packet(&self, packet: &[u8]) -> Option<ProcessIdentity> {
+    fn identity_for_flow(&self, key: FlowKey) -> Option<ProcessIdentity> {
         if !self.running.load(Ordering::Acquire) {
             return None;
         }
-        let key = parse(packet).ok()?.flow;
         let mut table = self.table.lock().ok()?;
         table.lookup(key, Instant::now())
     }
@@ -671,8 +670,8 @@ impl PacketBackend for Native {
         }
         self.receive_error(code)
     }
-    fn process_identity(&mut self, packet: &[u8]) -> Option<ProcessIdentity> {
-        self.flow_monitor.as_ref()?.identity_for_packet(packet)
+    fn process_identity(&mut self, flow: FlowKey) -> Option<ProcessIdentity> {
+        self.flow_monitor.as_ref()?.identity_for_flow(flow)
     }
     fn forward(&mut self, packet: &[u8]) -> Result<(), BackendError> {
         if self.mode != RunMode::Passthrough {
