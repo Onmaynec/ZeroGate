@@ -871,6 +871,18 @@ mod tests {
     }
 
     #[test]
+    fn quic_varint_supports_all_encoded_widths() {
+        assert_eq!(quic_varint(&[0x01], 0), Ok((1, 1)));
+        assert_eq!(quic_varint(&[0x40, 0x01], 0), Ok((1, 2)));
+        assert_eq!(quic_varint(&[0x80, 0, 0, 1], 0), Ok((1, 4)));
+        assert_eq!(
+            quic_varint(&[0xc0, 0, 0, 0, 0, 0, 0, 1], 0),
+            Ok((1, 8))
+        );
+        assert_eq!(quic_varint(&[0x40], 0), Err(Observation::Incomplete));
+    }
+
+    #[test]
     fn quic_rejects_bad_lengths_and_unknown_versions_safely() {
         assert_eq!(quic(&[0x40, 0, 0, 0, 1, 0, 0]), Observation::Unknown);
         assert_eq!(quic(&[0xc0, 0, 0, 0]), Observation::Incomplete);
