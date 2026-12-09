@@ -535,13 +535,18 @@ impl FlowMonitor {
                                     }
                                 };
                                 let counter =
-                                    match table.established_detail(key, endpoint_id, identity, now) {
+                                    match table.established_detail(key, endpoint_id, identity, now)
+                                    {
                                         EstablishOutcome::Inserted => continue,
                                         EstablishOutcome::AdditionalEndpoint => {
                                             &mut stats.additional_endpoint
                                         }
-                                        EstablishOutcome::Duplicate => &mut stats.duplicate_endpoint,
-                                        EstablishOutcome::Conflict => &mut stats.conflicting_endpoint,
+                                        EstablishOutcome::Duplicate => {
+                                            &mut stats.duplicate_endpoint
+                                        }
+                                        EstablishOutcome::Conflict => {
+                                            &mut stats.conflicting_endpoint
+                                        }
                                         EstablishOutcome::Rejected => &mut stats.table_rejected,
                                     };
                                 *counter = counter.saturating_add(1);
