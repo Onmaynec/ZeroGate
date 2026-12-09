@@ -1,16 +1,20 @@
 //! Командный интерфейс ZeroGate. Сообщения stderr, результат stdout.
 #![forbid(unsafe_code)]
+mod connectivity;
+
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, env, path::PathBuf, process::ExitCode};
 use zerogate_core::{Config, RunMode, Transport};
 use zerogate_strategy::{Protocol, Strategy};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = r#"ZeroGate — DNS Transport Diagnostics (alpha)
+const HELP: &str = r#"ZeroGate — Service Connectivity Diagnostics (alpha)
 
 Использование:
   zerogate --version
   zerogate doctor [--driver-dir ПУТЬ] [--json]
   zerogate status [--json]
+  zerogate probe plan --service youtube|discord|telegram|all [--timeout-ms 100..5000] [--json]
+  zerogate probe run --service youtube|discord|telegram|all [--timeout-ms 100..5000] [--json]
   zerogate config validate --config ФАЙЛ [--json]
   zerogate config plan --config ФАЙЛ [--strategy ФАЙЛ] [--json]
   zerogate strategy validate --strategy ФАЙЛ [--json]
@@ -207,6 +211,48 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             );
             Ok(if os && verified { 0 } else { 5 })
         }
+        "probe" if matches!(args.get(1).map(String::as_str), Some("plan" | "run")) => {
+            let o = Options::parse(&args[2..], &["--service", "--timeout-ms"])?;
+            let service = o.required("--service")?;
+            let endpoints = connectivity::endpoints(service).map_err(|e| CliError::new(2, e))?;
+            let budget =
+                connectivity::timeout(o.get("--timeout-ms")).map_err(|e| CliError::new(2, e))?;
+            if args[1] == "plan" {
+                emit(
+                    o.json,
+                    json!({"schema_version":1,"version":VERSION,"network_profile":connectivity::PROFILE,"timeout_ms":budget.as_millis() as u64,"endpoints":endpoints,"checks":["system_resolution","tcp_ipv4","tcp_ipv6"],"not_tested":["tls","http_api","quic","user_function"],"network_accessed":false,"driver_loaded_by_probe":false}),
+                    || {
+                        println!("План без сетевых запросов:");
+                        for e in &endpoints {
+                            println!("{} {} {}:{}", e.service, e.component, e.host, e.port);
+                        }
+                        println!(
+                            "Системный resolver и TCP IPv4/IPv6; TLS/HTTP/QUIC не проверяются."
+                        );
+                    },
+                );
+                return Ok(0);
+            }
+            let report = connectivity::run(&endpoints, budget, VERSION);
+            emit(o.json, json!(report), || {
+                for e in &report.endpoints {
+                    println!(
+                        "{} {}: resolution {:?}, TCP/IPv4 {:?}, TCP/IPv6 {:?}",
+                        e.endpoint.service,
+                        e.endpoint.host,
+                        e.system_resolution.status,
+                        e.tcp_ipv4.status,
+                        e.tcp_ipv6.status
+                    );
+                }
+                println!("TLS, HTTP/API, QUIC и функции сервисов не проверены.");
+            });
+            Ok(if report.all_endpoints_tcp_reachable {
+                0
+            } else {
+                6
+            })
+        }
         "status" => {
             let o = Options::parse(&args[1..], &[])?;
             let present =
@@ -365,6 +411,14 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                             r.tls_client_hellos,
                             r.overlap_conflicts,
                             r.capacity_hits
+                        );
+                        println!(
+                            "DNS/TCP: запросы {}; ответы {}; ошибки {}; malformed {}; лимиты {}",
+                            r.dns_tcp_queries,
+                            r.dns_tcp_responses,
+                            r.dns_tcp_errors,
+                            r.dns_tcp_malformed,
+                            r.dns_tcp_limit_hits
                         );
                     }
                 },

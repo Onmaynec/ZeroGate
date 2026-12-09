@@ -250,3 +250,29 @@ fn dns_tcp_profile_enables_reassembly_without_driver() {
     assert_eq!(v["targets"][0]["port"], 53);
     assert_eq!(v["tcp_reassembly"], true);
 }
+
+#[test]
+fn probe_plan_is_offline_and_explicit() {
+    let x = command()
+        .args(["probe", "plan", "--service", "all", "--json"])
+        .output()
+        .unwrap();
+    assert!(x.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["network_accessed"], false);
+    assert_eq!(v["driver_loaded_by_probe"], false);
+    assert_eq!(v["endpoints"].as_array().unwrap().len(), 6);
+    assert_eq!(v["network_profile"], "system-route-v1");
+    assert!(v["not_tested"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("tls")));
+    for args in [
+        vec!["probe", "run"],
+        vec!["probe", "run", "--service", "example.org"],
+        vec!["probe", "run", "--service", "all", "--timeout-ms", "0"],
+    ] {
+        let x = command().args(args).output().unwrap();
+        assert_eq!(x.status.code(), Some(2));
+    }
+}

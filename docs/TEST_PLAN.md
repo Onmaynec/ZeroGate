@@ -36,3 +36,8 @@
 ### DNS-over-TCP (alpha.3)
 
 Проверить неполный length prefix, границы кадров, несколько сообщений в префиксе, malformed/limit, out-of-order и retransmission. Проверить профиль `dns-tcp-observe.toml` без драйвера. Реальная двунаправленная приёмка остаётся невыполненной.
+
+
+### Service Connectivity Diagnostics (alpha.4)
+
+Проверить offline plan, строгую валидацию service/timeout, ограничение попыток, исключение локальных адресов, статусы ошибок, loopback TCP без payload. CI не выполняет внешних запросов к сервисам. Реальная доступность и функциональные проверки остаются открытыми.
