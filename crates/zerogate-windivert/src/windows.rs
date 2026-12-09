@@ -285,7 +285,7 @@ fn snapshot_process(pid: u32, event_qpc: i64, clock: EventClock) -> Option<Proce
     Some(ProcessIdentity {
         pid,
         created_at,
-        executable,
+        executable: executable.into(),
     })
 }
 
