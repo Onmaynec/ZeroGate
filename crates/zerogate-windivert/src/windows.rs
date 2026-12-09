@@ -392,6 +392,17 @@ impl FlowMonitor {
                     if handle == INVALID_HANDLE || handle.is_null() {
                         return Err(error("WinDivertOpen(FLOW)", error_code()).to_string());
                     }
+                    // FLOW events have no payload and are cheap; give their queue
+                    // enough headroom to reduce silent loss during connection bursts.
+                    for (param, value) in [(0, 4096), (1, 1000), (2, 4_194_304)] {
+                        if unsafe { (api.param)(handle, param, value) } == 0 {
+                            let failure = error("WinDivertSetParam(FLOW)", error_code());
+                            unsafe {
+                                (api.close)(handle);
+                            }
+                            return Err(failure.to_string());
+                        }
+                    }
                     Ok((files, api, handle))
                 })();
 
