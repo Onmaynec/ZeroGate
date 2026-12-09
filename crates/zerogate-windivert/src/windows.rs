@@ -239,14 +239,13 @@ impl EventClock {
     }
 
     fn filetime_at(self, qpc: i64) -> Option<u64> {
-        let ticks = qpc.checked_sub(self.qpc_base)?;
-        if ticks < 0 {
+        if self.frequency <= 0 {
             return None;
         }
-        let delta = (ticks as u128)
-            .checked_mul(10_000_000)?
-            .checked_div(self.frequency as u128)?;
-        u64::try_from(u128::from(self.filetime_base).checked_add(delta)?).ok()
+        let ticks = i128::from(qpc) - i128::from(self.qpc_base);
+        let delta = ticks.checked_mul(10_000_000)? / i128::from(self.frequency);
+        let filetime = i128::from(self.filetime_base).checked_add(delta)?;
+        u64::try_from(filetime).ok()
     }
 }
 
@@ -392,10 +391,9 @@ impl FlowMonitor {
                     table: Arc::clone(&worker_table),
                     running: Arc::clone(&worker_running),
                 };
-                let init = (|| -> Result<(VerifiedFiles, Api, Handle, EventClock), String> {
+                let init = (|| -> Result<(VerifiedFiles, Api, Handle), String> {
                     let files = verified_files(&dir).map_err(|e| e.to_string())?;
                     let api = Api::load(&files).map_err(|e| e.to_string())?;
-                    let clock = EventClock::capture().map_err(|e| e.to_string())?;
                     let filter = CString::new(config.flow_filter().map_err(|e| e.to_string())?)
                         .map_err(|_| "Некорректный FLOW filter".to_owned())?;
                     // FLOW requires SNIFF | RECV_ONLY. It receives metadata events, not packets.
@@ -403,10 +401,10 @@ impl FlowMonitor {
                     if handle == INVALID_HANDLE || handle.is_null() {
                         return Err(error("WinDivertOpen(FLOW)", error_code()).to_string());
                     }
-                    Ok((files, api, handle, clock))
+                    Ok((files, api, handle))
                 })();
 
-                let (files, api, handle, clock) = match init {
+                let (files, api, handle) = match init {
                     Ok(value) => value,
                     Err(message) => {
                         let _ = ready_tx.send(Err(message));
@@ -449,7 +447,9 @@ impl FlowMonitor {
                         let now = Instant::now();
                         match event {
                             1 => {
-                                let identity = snapshot_process(pid, address.stamp, clock);
+                                let identity = EventClock::capture()
+                                    .ok()
+                                    .and_then(|clock| snapshot_process(pid, address.stamp, clock));
                                 let _ = table.established(key, endpoint_id, identity, now);
                             }
                             2 => {
@@ -858,7 +858,7 @@ mod process_flow_tests {
             filetime_base: 1_000,
         };
         assert_eq!(clock.filetime_at(5_000_100), Some(5_001_000));
-        assert_eq!(clock.filetime_at(99), None);
+        assert_eq!(clock.filetime_at(99), Some(999));
     }
 }
 
