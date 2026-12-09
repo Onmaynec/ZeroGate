@@ -236,7 +236,7 @@ impl Config {
             .map(|(port, protocol)| format!("(remotePort == {port} and protocol == {protocol})"))
             .collect::<Vec<_>>()
             .join(" or ");
-        Ok(format!("outbound and ({clauses})"))
+        Ok(format!("({clauses})"))
     }
 
     /// Каждая цель — неделимая тройка IP, порт и транспорт.
@@ -692,7 +692,7 @@ mod tests {
         });
         assert_eq!(
             c.flow_filter().unwrap(),
-            "outbound and ((remotePort == 53 and protocol == 17) or (remotePort == 443 and protocol == 6))"
+            "((remotePort == 53 and protocol == 17) or (remotePort == 443 and protocol == 6))"
         );
     }
 
