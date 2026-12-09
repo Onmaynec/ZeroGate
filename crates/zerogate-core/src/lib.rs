@@ -119,6 +119,9 @@ pub struct Config {
     /// Пустой список сохраняет прежний режим без app-фильтра.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applications: Vec<ApplicationTarget>,
+    /// Pre-normalized allowlist; never serialized or accepted from TOML.
+    #[serde(skip)]
+    normalized_applications: Vec<String>,
 }
 impl Config {
     pub fn new(
@@ -140,6 +143,7 @@ impl Config {
             additional_targets: Vec::new(),
             tcp_reassembly: false,
             applications: Vec::new(),
+            normalized_applications: Vec::new(),
         }
     }
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -154,8 +158,13 @@ impl Config {
             return Err("Конфигурация больше 64 КиБ".into());
         }
         let text = std::str::from_utf8(&bytes).map_err(|_| "Конфигурация должна быть UTF-8")?;
-        let config: Self = toml::from_str(text).map_err(|e| format!("Ошибка TOML: {e}"))?;
+        let mut config: Self = toml::from_str(text).map_err(|e| format!("Ошибка TOML: {e}"))?;
         config.validate()?;
+        config.normalized_applications = config
+            .applications
+            .iter()
+            .map(|app| normalize_executable_path(&app.executable))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(config)
     }
     pub fn validate(&self) -> Result<(), String> {
@@ -207,15 +216,12 @@ impl Config {
         self.targets().any(|t| t.matches(key))
     }
     pub fn matches_application(&self, identity: &ProcessIdentity) -> bool {
-        if identity.pid == 0 || identity.created_at == 0 {
-            return false;
-        }
-        let Ok(executable) = normalize_executable_path(&identity.executable) else {
-            return false;
-        };
-        self.applications.iter().any(|app| {
-            normalize_executable_path(&app.executable).is_ok_and(|expected| expected == executable)
-        })
+        identity.pid != 0
+            && identity.created_at != 0
+            && self
+                .normalized_applications
+                .iter()
+                .any(|expected| expected == &identity.executable)
     }
     /// FLOW-layer filter: ограничивает сбор process metadata портами/протоколами
     /// выбранных сетевых целей. Точный IP дополнительно проверяется в user mode.
@@ -611,11 +617,13 @@ mod tests {
         let matching = ProcessIdentity {
             pid: 42,
             created_at: 100,
-            executable: r"c:\program files\browser\BROWSER.EXE".into(),
+            executable: normalize_executable_path(r"c:\program files\browser\BROWSER.EXE")
+                .unwrap(),
         };
         assert!(c.matches_application(&matching));
         let other = ProcessIdentity {
-            executable: r"C:\Program Files\Browser\helper.exe".into(),
+            executable: normalize_executable_path(r"C:\Program Files\Browser\helper.exe")
+                .unwrap(),
             ..matching.clone()
         };
         assert!(!c.matches_application(&other));
@@ -638,7 +646,7 @@ mod tests {
         m.identity = Some(ProcessIdentity {
             pid: 100,
             created_at: 1,
-            executable: r"C:\Apps\other.exe".into(),
+            executable: normalize_executable_path(r"C:\Apps\other.exe").unwrap(),
         });
         let stats = pump(&mut m, &c, || false).unwrap();
         assert_eq!(stats.forwarded, 1);
@@ -667,7 +675,7 @@ mod tests {
         m.identity = Some(ProcessIdentity {
             pid: 101,
             created_at: 200,
-            executable: r"c:\apps\BROWSER.exe".into(),
+            executable: normalize_executable_path(r"c:\apps\BROWSER.exe").unwrap(),
         });
         let stats = pump(&mut m, &c, || false).unwrap();
         assert!(stats.application_scope_enabled);
