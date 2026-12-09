@@ -51,6 +51,25 @@ fn dns_profile_is_udp_scoped_and_offline() {
 }
 
 #[test]
+fn application_scope_plan_is_offline_and_fail_open() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles/app-observe.toml");
+    let x = command()
+        .args(["config", "plan", "--config"])
+        .arg(path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["driver_loaded"], false);
+    assert_eq!(v["process_scope_enabled"], true);
+    assert_eq!(v["application_targets"].as_array().unwrap().len(), 2);
+    assert_eq!(v["unknown_process_policy"], "direct");
+    assert!(v["process_flow_filter"].as_str().unwrap().contains("remotePort == 443"));
+}
+
+#[test]
 fn help_describes_limitations() {
     let x = command().arg("--help").output().unwrap();
     assert!(x.status.success());
