@@ -17,8 +17,8 @@ use std::{
 use zerogate_core::{pump, Config, FlowDiagnostics, RunMode, Stats};
 use zerogate_packet::{FlowKey, Transport as PacketTransport};
 use zerogate_platform::{
-    normalize_executable_path, BackendError, PacketBackend, ProcessFlowTable, ProcessIdentity,
-    Received,
+    normalize_executable_path, BackendError, EstablishOutcome, FlowLookup, PacketBackend,
+    ProcessFlowTable, ProcessIdentity, Received,
 };
 
 type Handle = *mut c_void;
@@ -288,14 +288,41 @@ pub fn is_elevated() -> Result<bool, BackendError> {
     Ok(elevated != 0)
 }
 
-fn snapshot_process(pid: u32, event_qpc: i64, clock: EventClock) -> Option<ProcessIdentity> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotFailure {
+    Clock,
+    ZeroPid,
+    Open,
+    Times,
+    Creation,
+    Path,
+}
+
+fn record_snapshot_failure(stats: &mut FlowDiagnostics, reason: SnapshotFailure) {
+    stats.snapshot_failed = stats.snapshot_failed.saturating_add(1);
+    let counter = match reason {
+        SnapshotFailure::Clock => &mut stats.snapshot_clock_failed,
+        SnapshotFailure::ZeroPid => &mut stats.snapshot_pid_zero,
+        SnapshotFailure::Open => &mut stats.snapshot_open_failed,
+        SnapshotFailure::Times => &mut stats.snapshot_times_failed,
+        SnapshotFailure::Creation => &mut stats.snapshot_creation_invalid,
+        SnapshotFailure::Path => &mut stats.snapshot_path_failed,
+    };
+    *counter = counter.saturating_add(1);
+}
+
+fn snapshot_process(
+    pid: u32,
+    event_qpc: i64,
+    clock: EventClock,
+) -> Result<ProcessIdentity, SnapshotFailure> {
     if pid == 0 {
-        return None;
+        return Err(SnapshotFailure::ZeroPid);
     }
-    let event_time = clock.filetime_at(event_qpc)?;
+    let event_time = clock.filetime_at(event_qpc).ok_or(SnapshotFailure::Clock)?;
     let process = unsafe { OpenProcess(0x1000, 0, pid) }; // PROCESS_QUERY_LIMITED_INFORMATION
     if process.is_null() {
-        return None;
+        return Err(SnapshotFailure::Open);
     }
     let _process = KernelHandle(process);
     let mut creation = FileTime::default();
@@ -303,12 +330,12 @@ fn snapshot_process(pid: u32, event_qpc: i64, clock: EventClock) -> Option<Proce
     let mut kernel = FileTime::default();
     let mut user = FileTime::default();
     if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
-        return None;
+        return Err(SnapshotFailure::Times);
     }
     let created_at = creation.value();
     // If this PID now belongs to a process created after the event, it was reused.
     if created_at == 0 || created_at > event_time {
-        return None;
+        return Err(SnapshotFailure::Creation);
     }
 
     let mut path = vec![0u16; 32_768];
@@ -317,11 +344,11 @@ fn snapshot_process(pid: u32, event_qpc: i64, clock: EventClock) -> Option<Proce
         || length == 0
         || length as usize > path.len()
     {
-        return None;
+        return Err(SnapshotFailure::Path);
     }
-    let image = String::from_utf16(&path[..length as usize]).ok()?;
-    let executable = normalize_executable_path(&image).ok()?;
-    Some(ProcessIdentity {
+    let image = String::from_utf16(&path[..length as usize]).map_err(|_| SnapshotFailure::Path)?;
+    let executable = normalize_executable_path(&image).map_err(|_| SnapshotFailure::Path)?;
+    Ok(ProcessIdentity {
         pid,
         created_at,
         executable: executable.into(),
@@ -496,16 +523,33 @@ impl FlowMonitor {
                         let now = Instant::now();
                         match event {
                             1 => {
-                                let identity = EventClock::capture()
-                                    .ok()
+                                let snapshot = EventClock::capture()
+                                    .map_err(|_| SnapshotFailure::Clock)
                                     .and_then(|clock| snapshot_process(pid, address.stamp, clock));
                                 stats.established = stats.established.saturating_add(1);
-                                if identity.is_none() {
-                                    stats.snapshot_failed = stats.snapshot_failed.saturating_add(1);
-                                }
-                                if !table.established(key, endpoint_id, identity, now) {
-                                    stats.table_rejected = stats.table_rejected.saturating_add(1);
-                                }
+                                let identity = match snapshot {
+                                    Ok(identity) => Some(identity),
+                                    Err(reason) => {
+                                        record_snapshot_failure(&mut stats, reason);
+                                        None
+                                    }
+                                };
+                                let counter =
+                                    match table.established_detail(key, endpoint_id, identity, now)
+                                    {
+                                        EstablishOutcome::Inserted => continue,
+                                        EstablishOutcome::AdditionalEndpoint => {
+                                            &mut stats.additional_endpoint
+                                        }
+                                        EstablishOutcome::Duplicate => {
+                                            &mut stats.duplicate_endpoint
+                                        }
+                                        EstablishOutcome::Conflict => {
+                                            &mut stats.conflicting_endpoint
+                                        }
+                                        EstablishOutcome::Rejected => &mut stats.table_rejected,
+                                    };
+                                *counter = counter.saturating_add(1);
                             }
                             2 => {
                                 stats.deleted = stats.deleted.saturating_add(1);
@@ -549,11 +593,31 @@ impl FlowMonitor {
     }
 
     fn identity_for_flow(&self, key: FlowKey) -> Option<ProcessIdentity> {
-        if !self.running.load(Ordering::Acquire) {
-            return None;
+        // Release the table before acquiring diagnostics: the worker locks in the
+        // opposite direction. Lookup failure never blocks direct forwarding.
+        let result = if self.running.load(Ordering::Acquire) {
+            self.table
+                .lock()
+                .ok()
+                .map(|mut table| table.lookup_detail(key, Instant::now()))
+        } else {
+            None
+        };
+        if let Ok(mut stats) = self.diagnostics.lock() {
+            let counter = match &result {
+                Some(FlowLookup::Known(_)) => &mut stats.lookup_known,
+                Some(FlowLookup::Missing) => &mut stats.lookup_missing,
+                Some(FlowLookup::UnknownOwner) => &mut stats.lookup_unknown_owner,
+                Some(FlowLookup::Ambiguous) => &mut stats.lookup_ambiguous,
+                Some(FlowLookup::Overflow) => &mut stats.lookup_overflow,
+                None => &mut stats.lookup_unavailable,
+            };
+            *counter = counter.saturating_add(1);
         }
-        let mut table = self.table.lock().ok()?;
-        table.lookup(key, Instant::now())
+        match result {
+            Some(FlowLookup::Known(identity)) => Some(identity),
+            _ => None,
+        }
     }
 }
 impl Drop for FlowMonitor {
@@ -958,7 +1022,30 @@ mod process_flow_tests {
             frequency: 10_000_000,
             filetime_base: 1,
         };
-        assert!(snapshot_process(std::process::id(), 1, clock).is_none());
+        assert_eq!(
+            snapshot_process(std::process::id(), 1, clock),
+            Err(SnapshotFailure::Creation)
+        );
+    }
+
+    #[test]
+    fn snapshot_reasons_are_counted_without_identifiers() {
+        let clock = EventClock::capture().unwrap();
+        assert_eq!(snapshot_process(0, 0, clock), Err(SnapshotFailure::ZeroPid));
+        let mut stats = FlowDiagnostics::default();
+        for reason in [
+            SnapshotFailure::Clock,
+            SnapshotFailure::ZeroPid,
+            SnapshotFailure::Open,
+            SnapshotFailure::Times,
+            SnapshotFailure::Creation,
+            SnapshotFailure::Path,
+        ] {
+            record_snapshot_failure(&mut stats, reason);
+        }
+        assert_eq!(stats.snapshot_failed, 6);
+        assert_eq!(stats.snapshot_pid_zero, 1);
+        assert_eq!(stats.snapshot_creation_invalid, 1);
     }
 
     #[test]

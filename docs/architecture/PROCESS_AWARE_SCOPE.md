@@ -33,7 +33,7 @@ QPC timestamp события сопоставляется с FILETIME. Если 
 
 - FLOW_ESTABLISHED добавляет endpoint; новая запись не вытесняет активные при заполнении таблицы.
 - FLOW_DELETED удаляет только соответствующий endpoint ID. Запоздалое удаление старого endpoint не может удалить новую запись с тем же tuple.
-- Если один tuple одновременно относится к нескольким endpoint, lookup становится ambiguous и возвращает unknown, пока конфликт не исчезнет.
+- Если один tuple относится к нескольким endpoint, с alpha.7 lookup возвращает identity лишь при полном согласии всех проверенных PID, creation time и пути; неизвестный либо конфликтующий endpoint оставляет unknown.
 - Если процесс нельзя идентифицировать, endpoint сохраняется как unknown, чтобы не приписать tuple соседнему процессу.
 - Таблица ограничена 4096 tuple, 8 endpoint на tuple и TTL 60 секунд. Переполнение, overflow и истечение TTL приводят к unknown.
 - После ошибки FLOW collector таблица очищается, а все последующие lookup возвращают unknown.
@@ -83,3 +83,7 @@ Unit tests покрывают нормализацию пути, запрет ba
 ## Исправление alpha.6
 
 WinDivert 2.2.2 использует host-order 128-bit FLOW addresses; `WinDivertHelperHtonIPv6Address` меняет порядок всех 16 байт. Старый decoder переставлял байты только внутри 32-bit words. Независимые byte fixtures; live attribution требует повторной приёмки. `flow_diagnostics` — nullable агрегат run-отчёта: received, rejected_address, outside_scope, established, deleted, snapshot_failed, table_rejected, delete_miss, receive_error. Снимается после завершения FLOW worker; очередь может содержать события после последнего сетевого пакета. Это счётчики событий, не пакетов, без идентификаторов. Unknown/direct политика неизменна.
+
+## Корреляция alpha.7
+
+WinDivert 2.2.2 `windivert_flow_established_classify` ставит FLOW_ESTABLISHED в очередь до `FwpsFlowAssociateContext0`. Число событий не гарантирует число уникальных endpoint или соответствие удалений. Alpha.6 scoped Passthrough зарегистрировал вдвое больше established, чем Observe; связь с reinjection и причина snapshot failures пока гипотезы. Alpha.7 различает повтор идентичного endpoint, конфликт его снимков и дополнительный endpoint. Согласие всех полных проверенных identity разрешено; None никогда не игнорируется. Новый конфликт одного endpoint не перезаписывает identity, а сохраняет unknown до удаления или TTL. Счётчики `snapshot_*` показывают причины отказов, `lookup_*` — результаты корреляции; их суммы соответственно равны snapshot_failed и числу попыток lookup. Ни один счётчик не является числом уникальных процессов. Не публикуются исходные PID/endpoint/IP. Передача direct предшествует lookup, без новых операций над трафиком. Неизвестный владелец по-прежнему unknown; корректность на физическом Passthrough требует проверки.

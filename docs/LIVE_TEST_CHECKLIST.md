@@ -54,3 +54,7 @@
 ## Повторная приёмка alpha.6
 
 На alpha.4 Windows x64 подтверждены запуск/таймер/Ctrl+C, два Observe TCP/HTTP IPv4 прогона (100 пакетов, 20 HTTP каждый), Passthrough (100 forwarded), но app scope дал 200 unknown из 200. На alpha.6 повторить подготовку без -Destination в Windows PowerShell 5.1, doctor без и с повышением прав и тот же стенд с двумя приложениями. Для принятия app scope нужны ненулевые matched и excluded, успешные HTTP-ответы; unknown допустим для гонок, но не 100% неизвестных. Сохранить flow_diagnostics; не публиковать IP, PID, локальные пути и payload. IPv6, UDP и нагрузка не подтверждены.
+
+## Повторная приёмка alpha.7
+
+Alpha.6 scoped Observe: 200 parsed, 80 matched, 80 excluded, 40 unknown, 40 established/deleted, 0 snapshot failures. Scoped Passthrough: 200 parsed/forwarded, 200 unknown, 80 established, 40 deleted, 40 snapshot failures. На одном и том же контролируемом TCP/HTTP стенде повторить оба режима с двумя приложениями, подтвердить HTTP-ответы и контрольную сумму до/во время/после. Сравнить `snapshot_*`, `duplicate_endpoint`, `additional_endpoint`, `conflicting_endpoint`, `lookup_*`; если matched/excluded остаются нулевыми, attribution не принята. Нельзя считать неизвестный PID подтверждённым владельцем. IPv6/UDP и нагрузка по-прежнему не проверены.
