@@ -308,8 +308,12 @@ fn flow_ip(raw: &[u8]) -> Option<std::net::IpAddr> {
 }
 
 fn flow_key_from_address(address: &Address) -> Option<(u64, u32, FlowKey)> {
-    // WINDIVERT_ADDRESS: Layer is bits 0..7, Event 8..15, Outbound bit 17.
-    if address.flags & 0xff != 2 || address.flags & (1 << 17) == 0 {
+    // FLOW_ESTABLISHED must be outbound. FLOW_DELETED can be directionless;
+    // endpoint ID + exact tuple still make deletion safe.
+    let layer = address.flags & 0xff;
+    let event = (address.flags >> 8) & 0xff;
+    let outbound = address.flags & (1 << 17) != 0;
+    if layer != 2 || (event == 1 && !outbound) || (event != 1 && event != 2) {
         return None;
     }
     let details = &address.details;
@@ -847,11 +851,13 @@ mod process_flow_tests {
     }
 
     #[test]
-    fn flow_address_rejects_inbound_and_unsupported_protocols() {
+    fn flow_address_rejects_inbound_establishments_but_accepts_directionless_deletes() {
         let mut address = flow_address();
         address.flags &= !(1 << 17);
         assert!(flow_key_from_address(&address).is_none());
-        address.flags |= 1 << 17;
+        address.flags = 2 | (2 << 8);
+        assert!(flow_key_from_address(&address).is_some());
+        address.flags = 2 | (1 << 8) | (1 << 17);
         address.details[56] = 1;
         assert!(flow_key_from_address(&address).is_none());
     }
