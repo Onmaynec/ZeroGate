@@ -263,8 +263,7 @@ fn snapshot_process(pid: u32, event_qpc: i64, clock: EventClock) -> Option<Proce
     let mut exit = FileTime::default();
     let mut kernel = FileTime::default();
     let mut user = FileTime::default();
-    if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } == 0
-    {
+    if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
         return None;
     }
     let created_at = creation.value();
@@ -857,4 +856,3 @@ mod process_flow_tests {
         assert_eq!(clock.filetime_at(99), Some(999));
     }
 }
-
