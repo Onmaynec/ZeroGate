@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, process::ExitCode};
 use zerogate_core::{Config, RunMode, Transport};
 use zerogate_strategy::{Protocol, Strategy};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = r#"ZeroGate — Process-aware Network Scope (alpha)
+const HELP: &str = r#"ZeroGate — DNS Transport Diagnostics (alpha)
 
 Использование:
   zerogate --version
