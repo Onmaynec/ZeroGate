@@ -29,6 +29,17 @@ pub fn inspect(info: &PacketInfo, packet: &[u8]) -> Observation {
     {
         return dns(payload);
     }
+    // TCP segments are not DNS message boundaries. Only the SYN-anchored
+    // stream observer can classify framed DNS on port 53.
+    if info.flow.transport == Transport::Tcp
+        && (info.flow.source_port == 53 || info.flow.destination_port == 53)
+    {
+        return if payload.is_empty() {
+            Observation::Empty
+        } else {
+            Observation::Unknown
+        };
+    }
     inspect_payload(info.flow.transport, payload)
 }
 /// Наблюдение над непрерывным префиксом или полезной нагрузкой одного пакета.
@@ -427,6 +438,45 @@ fn dns(data: &[u8]) -> Observation {
         }
     } else {
         Observation::DnsQuery
+    }
+}
+
+/// Diagnostic budget, not the protocol's maximum (65535 bytes).
+pub const DNS_TCP_MESSAGE_LIMIT: usize = 16_384;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsTcpFrame {
+    Complete {
+        observation: Observation,
+        consumed: usize,
+    },
+    Incomplete,
+    Malformed,
+    Limit,
+}
+
+/// Parse one length-prefixed DNS message at a known TCP stream boundary.
+/// A complete frame with a truncated DNS body is malformed, not pending.
+pub fn inspect_dns_tcp_frame(data: &[u8]) -> DnsTcpFrame {
+    if data.len() < 2 {
+        return DnsTcpFrame::Incomplete;
+    }
+    let len = usize::from(u16::from_be_bytes([data[0], data[1]]));
+    if len < 12 {
+        return DnsTcpFrame::Malformed;
+    }
+    if len > DNS_TCP_MESSAGE_LIMIT {
+        return DnsTcpFrame::Limit;
+    }
+    let Some(message) = data.get(2..2 + len) else {
+        return DnsTcpFrame::Incomplete;
+    };
+    match dns(message) {
+        Observation::Incomplete | Observation::Malformed => DnsTcpFrame::Malformed,
+        observation => DnsTcpFrame::Complete {
+            observation,
+            consumed: len + 2,
+        },
     }
 }
 
@@ -903,5 +953,59 @@ mod tests {
             }
             let _ = (tls(&b), http(&b), quic(&b));
         }
+    }
+}
+
+#[cfg(test)]
+mod dns_tcp_tests {
+    use super::*;
+
+    fn query() -> Vec<u8> {
+        let mut frame = vec![0, 17, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        frame.extend_from_slice(&[0, 0, 1, 0, 1]);
+        frame
+    }
+
+    #[test]
+    fn partial_and_concatenated_frames() {
+        let frame = query();
+        for end in 0..frame.len() {
+            assert_eq!(
+                inspect_dns_tcp_frame(&frame[..end]),
+                DnsTcpFrame::Incomplete
+            );
+        }
+        let mut pair = frame.clone();
+        pair.extend_from_slice(&frame);
+        assert_eq!(
+            inspect_dns_tcp_frame(&pair),
+            DnsTcpFrame::Complete {
+                observation: Observation::DnsQuery,
+                consumed: frame.len(),
+            }
+        );
+        let mut response = frame;
+        response[4] = 0x83;
+        response[5] = 3;
+        assert_eq!(
+            inspect_dns_tcp_frame(&response),
+            DnsTcpFrame::Complete {
+                observation: Observation::DnsResponse {
+                    rcode: 3,
+                    truncated: true,
+                },
+                consumed: response.len(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_length_and_truncated_body() {
+        assert_eq!(inspect_dns_tcp_frame(&[0, 0]), DnsTcpFrame::Malformed);
+        assert_eq!(inspect_dns_tcp_frame(&[0xff, 0xff]), DnsTcpFrame::Limit);
+        let mut frame = query();
+        frame[1] = 16;
+        frame.pop();
+        assert_eq!(inspect_dns_tcp_frame(&frame), DnsTcpFrame::Malformed);
     }
 }

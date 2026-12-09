@@ -232,3 +232,21 @@ fn multi_record_tls_lab() {
     assert_eq!(v["expected_outcome"], "split");
     assert!(v["largest_output_payload"].as_u64().unwrap() <= 16);
 }
+
+#[test]
+fn dns_tcp_profile_enables_reassembly_without_driver() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/dns-tcp-observe.toml");
+    let x = command()
+        .args(["config", "plan", "--config"])
+        .arg(path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["driver_loaded"], false);
+    assert_eq!(v["targets"][0]["transport"], "tcp");
+    assert_eq!(v["targets"][0]["port"], 53);
+    assert_eq!(v["tcp_reassembly"], true);
+}

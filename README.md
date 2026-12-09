@@ -6,7 +6,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Статус-alpha-orange)
-![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.2-blue)
+![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.3-blue)
 
 ZeroGate — открытый проект на Rust для локальной избирательной обработки сетевого трафика. Основной сценарий — прямое подключение без обязательной VPN-подписки. Альтернативные маршруты через доверенные прокси являются дополнительной функцией.
 
@@ -32,6 +32,7 @@ ZeroGate — открытый проект на Rust для локальной �
 - [Формат ZGS v1](docs/ZGS.md) — локальные стратегии и проверка совместимости.
 - [Extended Transport](docs/architecture/EXTENDED_TRANSPORT.md) — DNS/UDP, QUIC и границы диагностики.
 - [Process-aware Scope](docs/architecture/PROCESS_AWARE_SCOPE.md) — WinDivert FLOW, PID reuse, endpoint correlation и fail-open.
+- [DNS-over-TCP](docs/architecture/DNS_TCP.md) — ограниченная диагностика TCP-префикса.
 - [История изменений](CHANGELOG.md).
 
 ## Дорожная карта
@@ -51,7 +52,9 @@ ZeroGate — открытый проект на Rust для локальной �
 
 ## Текущее состояние
 
-Разрабатывается **v0.3.0-alpha.2 — Process-aware Network Scope**. Поверх Extended Transport добавлена привязка выбранных outbound flow к полному абсолютному пути EXE. Windows FLOW collector получает PID, endpoint ID и 5-tuple; ProcessIdentity включает FILETIME создания процесса и нормализованный путь. Таблица ограничена по размеру и TTL, защищена от позднего FLOW_DELETED, PID reuse и конфликтующих endpoint. Неоднозначная идентичность становится unknown/direct.
+Разрабатывается **v0.3.0-alpha.3 — DNS Transport Diagnostics**. При `tcp_reassembly = true` доступна ограниченная SYN-anchored диагностика DNS-over-TCP на порту 53: разбор последовательных length-prefixed сообщений, раздельные счётчики в `reassembly`, без повторного подсчёта одинаковых TCP retransmissions. Не более 32 сообщений и 16 424 байт начального префикса на поток. Live visibility остаётся outbound-only; входящие ответы не подтверждены.
+
+В предыдущей версии v0.3.0-alpha.2 — Process-aware Network Scope Поверх Extended Transport добавлена привязка выбранных outbound flow к полному абсолютному пути EXE. Windows FLOW collector получает PID, endpoint ID и 5-tuple; ProcessIdentity включает FILETIME создания процесса и нормализованный путь. Таблица ограничена по размеру и TTL, защищена от позднего FLOW_DELETED, PID reuse и конфликтующих endpoint. Неоднозначная идентичность становится unknown/direct.
 
 Добавлен пример `profiles/app-observe.toml` и offline `config plan`, показывающий FLOW filter и политику unknown=direct. App scope ограничивает диагностику; он не блокирует и не перенаправляет трафик. В Passthrough исходные байты возвращаются до проверки process identity. Уже существующие соединения, первый пакет до FLOW event и shared/inherited sockets могут быть unknown. Путь процесса и PID не попадают в отчёты.
 
