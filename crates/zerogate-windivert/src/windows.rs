@@ -263,15 +263,7 @@ fn snapshot_process(pid: u32, event_qpc: i64, clock: EventClock) -> Option<Proce
     let mut exit = FileTime::default();
     let mut kernel = FileTime::default();
     let mut user = FileTime::default();
-    if unsafe {
-        GetProcessTimes(
-            process,
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
-    } == 0
+    if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } == 0
     {
         return None;
     }
@@ -423,9 +415,8 @@ impl FlowMonitor {
 
                 loop {
                     let mut address: Address = unsafe { zeroed() };
-                    let ok = unsafe {
-                        (api.recv_sync)(handle, null_mut(), 0, null_mut(), &mut address)
-                    };
+                    let ok =
+                        unsafe { (api.recv_sync)(handle, null_mut(), 0, null_mut(), &mut address) };
                     if ok == 0 {
                         if error_code() == ERROR_NO_DATA {
                             break;
@@ -474,7 +465,9 @@ impl FlowMonitor {
             }
             Err(_) => {
                 let _ = join.join();
-                return Err(BackendError("FLOW collector завершился до инициализации".into()));
+                return Err(BackendError(
+                    "FLOW collector завершился до инициализации".into(),
+                ));
             }
         };
         Ok(Self {
@@ -544,7 +537,12 @@ impl Native {
         let flow_monitor = if config.applications.is_empty() {
             None
         } else {
-            Some(FlowMonitor::start(dir, config.clone(), api.shutdown, api.close)?)
+            Some(FlowMonitor::start(
+                dir,
+                config.clone(),
+                api.shutdown,
+                api.close,
+            )?)
         };
         let event = unsafe { CreateEventW(null(), 1, 0, null()) };
         if event.is_null() {
@@ -660,9 +658,7 @@ impl PacketBackend for Native {
         self.receive_error(code)
     }
     fn process_identity(&mut self, packet: &[u8]) -> Option<ProcessIdentity> {
-        self.flow_monitor
-            .as_ref()?
-            .identity_for_packet(packet)
+        self.flow_monitor.as_ref()?.identity_for_packet(packet)
     }
     fn forward(&mut self, packet: &[u8]) -> Result<(), BackendError> {
         if self.mode != RunMode::Passthrough {
