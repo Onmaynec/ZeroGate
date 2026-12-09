@@ -592,6 +592,26 @@ mod tests {
         packet
     }
 
+    fn udp_packet_v6(source_port: u16, destination_port: u16, payload: &[u8]) -> Vec<u8> {
+        let udp_len = 8 + payload.len();
+        let mut packet = vec![0; 40 + udp_len];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        packet[6] = 17;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&[
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+        ]);
+        packet[24..40].copy_from_slice(&[
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
+        ]);
+        packet[40..42].copy_from_slice(&source_port.to_be_bytes());
+        packet[42..44].copy_from_slice(&destination_port.to_be_bytes());
+        packet[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        packet[48..].copy_from_slice(payload);
+        packet
+    }
+
     fn hello(add_sni: bool, add_ech: bool) -> Vec<u8> {
         let mut h = vec![3, 3];
         h.extend([0; 32]);
@@ -809,6 +829,20 @@ mod tests {
         let packet = udp_packet(53000, 443, &payload);
         let info = parse(&packet).unwrap();
         assert_eq!(inspect(&info, &packet), Observation::Unknown);
+    }
+
+    #[test]
+    fn dns_and_quic_inspection_support_ipv6_udp() {
+        let dns = dns_query();
+        let packet = udp_packet_v6(53000, 53, &dns);
+        let info = parse(&packet).unwrap();
+        assert_eq!(info.flow.destination, "2001:db8::53".parse().unwrap());
+        assert_eq!(inspect(&info, &packet), Observation::DnsQuery);
+
+        let quic_initial = [0xc0, 0, 0, 0, 1, 0, 0, 0, 1, 0x01];
+        let packet = udp_packet_v6(53000, 443, &quic_initial);
+        let info = parse(&packet).unwrap();
+        assert_eq!(inspect(&info, &packet), Observation::QuicInitial);
     }
 
     #[test]
