@@ -347,6 +347,19 @@ fn flow_key_from_address(address: &Address) -> Option<(u64, u32, FlowKey)> {
     ))
 }
 
+struct FlowWorkerCleanup {
+    table: Arc<Mutex<ProcessFlowTable>>,
+    running: Arc<AtomicBool>,
+}
+impl Drop for FlowWorkerCleanup {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        if let Ok(mut table) = self.table.lock() {
+            table.clear();
+        }
+    }
+}
+
 struct FlowMonitor {
     handle: usize,
     shutdown: Shutdown,
@@ -364,7 +377,7 @@ impl FlowMonitor {
     ) -> Result<Self, BackendError> {
         let table = Arc::new(Mutex::new(ProcessFlowTable::new(
             4096,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             Instant::now(),
         )));
         let running = Arc::new(AtomicBool::new(false));
@@ -375,6 +388,10 @@ impl FlowMonitor {
         let join = thread::Builder::new()
             .name("zerogate-flow-attribution".into())
             .spawn(move || {
+                let _cleanup = FlowWorkerCleanup {
+                    table: Arc::clone(&worker_table),
+                    running: Arc::clone(&worker_running),
+                };
                 let init = (|| -> Result<(VerifiedFiles, Api, Handle, EventClock), String> {
                     let files = verified_files(&dir).map_err(|e| e.to_string())?;
                     let api = Api::load(&files).map_err(|e| e.to_string())?;
@@ -443,10 +460,6 @@ impl FlowMonitor {
                     }
                 }
 
-                worker_running.store(false, Ordering::Release);
-                if let Ok(mut table) = worker_table.lock() {
-                    table.clear();
-                }
                 drop(files);
                 drop(api);
                 // The handle is closed by FlowMonitor after the worker has stopped.
