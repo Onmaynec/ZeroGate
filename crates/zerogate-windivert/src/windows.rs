@@ -364,7 +364,7 @@ impl FlowMonitor {
     ) -> Result<Self, BackendError> {
         let table = Arc::new(Mutex::new(ProcessFlowTable::new(
             4096,
-            Duration::from_secs(300),
+            Duration::from_secs(10),
             Instant::now(),
         )));
         let running = Arc::new(AtomicBool::new(false));
