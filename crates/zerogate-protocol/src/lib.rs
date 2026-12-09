@@ -970,7 +970,10 @@ mod dns_tcp_tests {
     fn partial_and_concatenated_frames() {
         let frame = query();
         for end in 0..frame.len() {
-            assert_eq!(inspect_dns_tcp_frame(&frame[..end]), DnsTcpFrame::Incomplete);
+            assert_eq!(
+                inspect_dns_tcp_frame(&frame[..end]),
+                DnsTcpFrame::Incomplete
+            );
         }
         let mut pair = frame.clone();
         pair.extend_from_slice(&frame);
