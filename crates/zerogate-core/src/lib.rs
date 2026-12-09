@@ -657,7 +657,9 @@ mod tests {
         m.identity = Some(ProcessIdentity {
             pid: 100,
             created_at: 1,
-            executable: normalize_executable_path(r"C:\Apps\other.exe").unwrap().into(),
+            executable: normalize_executable_path(r"C:\Apps\other.exe")
+                .unwrap()
+                .into(),
         });
         let stats = pump(&mut m, &c, || false).unwrap();
         assert_eq!(stats.forwarded, 1);
@@ -686,7 +688,9 @@ mod tests {
         m.identity = Some(ProcessIdentity {
             pid: 101,
             created_at: 200,
-            executable: normalize_executable_path(r"c:\apps\BROWSER.exe").unwrap().into(),
+            executable: normalize_executable_path(r"c:\apps\BROWSER.exe")
+                .unwrap()
+                .into(),
         });
         let stats = pump(&mut m, &c, || false).unwrap();
         assert!(stats.application_scope_enabled);
