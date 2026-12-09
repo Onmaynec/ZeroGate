@@ -25,6 +25,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Windows PowerShell 5.1 default destination (no driver start)
+        shell: powershell
+        run: |
+          $Script = (Resolve-Path ./scripts/prepare-driver.ps1).Path
+          Push-Location $env:RUNNER_TEMP
+          try { & $Script } finally { Pop-Location }
+          ./target/x86_64-pc-windows-msvc/release/zerogate.exe doctor --driver-dir ./driver --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Проверка официальных файлов WinDivert без запуска драйвера
         shell: pwsh
         run: |

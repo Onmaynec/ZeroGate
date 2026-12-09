@@ -6,7 +6,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Статус-alpha-orange)
-![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.5-blue)
+![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.6-blue)
 
 ZeroGate — открытый проект на Rust для локальной избирательной обработки сетевого трафика. Основной сценарий — прямое подключение без обязательной VPN-подписки. Альтернативные маршруты через доверенные прокси являются дополнительной функцией.
 
@@ -51,6 +51,8 @@ ZeroGate — открытый проект на Rust для локальной �
 | v1.0.0 | Stable Release |
 
 ## Текущее состояние
+
+**v0.3.0-alpha.6 — Windows Compatibility & Process Attribution Fix**: ASCII-скрипт подготовки WinDivert, default destination в Windows PowerShell 5.1/7, проверка повышения прав до запуска драйвера, исправленный host-order decoder FLOW и агрегированные `flow_diagnostics`. На alpha.4 подтверждены Observe/Passthrough counters локального TCP/HTTP IPv4 стенда; app attribution не прошёл (200/200 unknown). Повторная приёмка обязательна.
 
 **v0.3.0-alpha.5 — Advanced Connectivity Diagnostics**: opt-in `--https on` добавляет проверку TLS и HTTPS HEAD каждого семейства адресов через установленный системный curl. JSON schema_version=2; проверка сертификатов обязательна, редиректы и пользовательские curlrc не используются. HTTP 4xx/5xx не считается успехом функции, но подтверждает получение HTTP-ответа. См. [контракт](docs/architecture/SERVICE_DIAGNOSTICS.md).
 

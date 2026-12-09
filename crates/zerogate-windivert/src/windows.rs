@@ -14,7 +14,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use zerogate_core::{pump, Config, RunMode, Stats};
+use zerogate_core::{pump, Config, FlowDiagnostics, RunMode, Stats};
 use zerogate_packet::{FlowKey, Transport as PacketTransport};
 use zerogate_platform::{
     normalize_executable_path, BackendError, PacketBackend, ProcessFlowTable, ProcessIdentity,
@@ -91,6 +91,7 @@ extern "system" {
     fn GetLastError() -> u32;
     fn SetLastError(code: u32);
     fn CloseHandle(handle: Handle) -> Bool;
+    fn GetCurrentProcess() -> Handle;
     fn OpenProcess(access: u32, inherit: Bool, process_id: u32) -> Handle;
     fn GetProcessTimes(
         process: Handle,
@@ -249,6 +250,44 @@ impl EventClock {
     }
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> Bool;
+    fn GetTokenInformation(
+        token: Handle,
+        class: i32,
+        information: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> Bool;
+}
+
+pub fn is_elevated() -> Result<bool, BackendError> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) } == 0 {
+        return Err(error("OpenProcessToken", error_code()));
+    }
+    let _token = KernelHandle(token);
+    let mut elevated = 0u32;
+    let mut returned = 0u32;
+    if unsafe {
+        GetTokenInformation(
+            token,
+            20, // TokenElevation
+            (&mut elevated as *mut u32).cast(),
+            size_of::<u32>() as u32,
+            &mut returned,
+        )
+    } == 0
+    {
+        return Err(error("GetTokenInformation(TokenElevation)", error_code()));
+    }
+    if returned != size_of::<u32>() as u32 {
+        return Err(BackendError("Unexpected TokenElevation size".into()));
+    }
+    Ok(elevated != 0)
+}
+
 fn snapshot_process(pid: u32, event_qpc: i64, clock: EventClock) -> Option<ProcessIdentity> {
     if pid == 0 {
         return None;
@@ -293,12 +332,9 @@ fn flow_ip(raw: &[u8]) -> Option<std::net::IpAddr> {
     if raw.len() != 16 {
         return None;
     }
-    let mut network = [0u8; 16];
-    for index in 0..4 {
-        let offset = index * 4;
-        let word = u32::from_le_bytes(raw.get(offset..offset + 4)?.try_into().ok()?);
-        network[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
-    }
+    // WinDivertHelperHtonIPv6Address in 2.2.2 reverses all 16 bytes.
+    let mut network: [u8; 16] = raw.try_into().ok()?;
+    network.reverse();
     let ipv6 = std::net::Ipv6Addr::from(network);
     Some(
         ipv6.to_ipv4_mapped()
@@ -361,6 +397,7 @@ struct FlowMonitor {
     join: Option<JoinHandle<()>>,
     table: Arc<Mutex<ProcessFlowTable>>,
     running: Arc<AtomicBool>,
+    diagnostics: Arc<Mutex<FlowDiagnostics>>,
 }
 impl FlowMonitor {
     fn start(
@@ -377,6 +414,8 @@ impl FlowMonitor {
         let running = Arc::new(AtomicBool::new(false));
         let worker_table = Arc::clone(&table);
         let worker_running = Arc::clone(&running);
+        let diagnostics = Arc::new(Mutex::new(FlowDiagnostics::default()));
+        let worker_diagnostics = Arc::clone(&diagnostics);
         let dir = dir.to_path_buf();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize, String>>(1);
         let join = thread::Builder::new()
@@ -432,20 +471,25 @@ impl FlowMonitor {
                     let ok =
                         unsafe { (api.recv_sync)(handle, null_mut(), 0, null_mut(), &mut address) };
                     if ok == 0 {
-                        if error_code() == ERROR_NO_DATA {
-                            break;
+                        let code = error_code();
+                        if code != ERROR_NO_DATA {
+                            if let Ok(mut stats) = worker_diagnostics.lock() {
+                                stats.receive_error = Some(code);
+                            }
                         }
-                        // Any unexpected collector error disables attribution for this run.
                         break;
                     }
+                    let Ok(mut stats) = worker_diagnostics.lock() else {
+                        break;
+                    };
+                    stats.received = stats.received.saturating_add(1);
                     let event = (address.flags >> 8) & 0xff;
-                    if event != 1 && event != 2 {
-                        continue;
-                    }
                     let Some((endpoint_id, pid, key)) = flow_key_from_address(&address) else {
+                        stats.rejected_address = stats.rejected_address.saturating_add(1);
                         continue;
                     };
                     if !config.matches_flow(key) {
+                        stats.outside_scope = stats.outside_scope.saturating_add(1);
                         continue;
                     }
                     if let Ok(mut table) = worker_table.lock() {
@@ -455,10 +499,19 @@ impl FlowMonitor {
                                 let identity = EventClock::capture()
                                     .ok()
                                     .and_then(|clock| snapshot_process(pid, address.stamp, clock));
-                                let _ = table.established(key, endpoint_id, identity, now);
+                                stats.established = stats.established.saturating_add(1);
+                                if identity.is_none() {
+                                    stats.snapshot_failed = stats.snapshot_failed.saturating_add(1);
+                                }
+                                if !table.established(key, endpoint_id, identity, now) {
+                                    stats.table_rejected = stats.table_rejected.saturating_add(1);
+                                }
                             }
                             2 => {
-                                let _ = table.deleted(key, endpoint_id, now);
+                                stats.deleted = stats.deleted.saturating_add(1);
+                                if !table.deleted(key, endpoint_id, now) {
+                                    stats.delete_miss = stats.delete_miss.saturating_add(1);
+                                }
                             }
                             _ => {}
                         }
@@ -491,6 +544,7 @@ impl FlowMonitor {
             join: Some(join),
             table,
             running,
+            diagnostics,
         })
     }
 
@@ -765,10 +819,21 @@ pub fn status() -> Result<bool, BackendError> {
 }
 pub fn run(config: &Config, dir: &Path) -> Result<Stats, BackendError> {
     config.validate().map_err(BackendError)?;
+    if !is_elevated()? {
+        return Err(BackendError(
+            "WinDivert requires an elevated terminal (Run as administrator)".into(),
+        ));
+    }
     let _single = acquire()?;
     let _console = ConsoleGuard::register()?;
     let mut native = Native::open(config, dir)?;
-    pump(&mut native, config, || STOP.load(Ordering::Relaxed))
+    let mut stats = pump(&mut native, config, || STOP.load(Ordering::Relaxed))?;
+    if let Some(monitor) = native.flow_monitor.take() {
+        let diagnostics = Arc::clone(&monitor.diagnostics);
+        drop(monitor);
+        stats.flow_diagnostics = diagnostics.lock().ok().map(|value| value.clone());
+    }
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -777,12 +842,7 @@ mod process_flow_tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     fn write_host_order_ipv6(target: &mut [u8], offset: usize, address: Ipv6Addr) {
-        let octets = address.octets();
-        for index in 0..4 {
-            let start = index * 4;
-            let word = u32::from_be_bytes(octets[start..start + 4].try_into().unwrap());
-            target[offset + start..offset + start + 4].copy_from_slice(&word.to_le_bytes());
-        }
+        target[offset..offset + 16].copy_from_slice(&u128::from(address).to_le_bytes());
     }
 
     fn flow_address() -> Address {
@@ -809,6 +869,23 @@ mod process_flow_tests {
         address.details[54..56].copy_from_slice(&443u16.to_le_bytes());
         address.details[56] = 6;
         address
+    }
+
+    #[test]
+    fn flow_ip_uses_fixed_windivert_host_order_vectors() {
+        let v4 = [196, 0, 168, 192, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let v6 = [6, 0, 5, 0, 4, 0, 3, 0, 2, 0, 1, 0, 184, 13, 1, 32];
+        assert_eq!(
+            flow_ip(&v4),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 196)))
+        );
+        assert_eq!(flow_ip(&v6), Some("2001:db8:1:2:3:4:5:6".parse().unwrap()));
+        assert_eq!(flow_ip(&v4[..15]), None);
+    }
+
+    #[test]
+    fn elevation_can_be_read_without_driver() {
+        assert!(is_elevated().is_ok());
     }
 
     #[test]

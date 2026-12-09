@@ -69,7 +69,13 @@ pub fn supported() -> bool {
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod windows;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub use windows::{run, status};
+pub use windows::{is_elevated, run, status};
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub fn is_elevated() -> Result<bool, BackendError> {
+    Err(BackendError(
+        "Windows token elevation is unavailable".into(),
+    ))
+}
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 pub fn run(_: &Config, _: &Path) -> Result<Stats, BackendError> {
     Err(BackendError(

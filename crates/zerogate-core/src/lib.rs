@@ -412,6 +412,20 @@ impl ProtocolStats {
     }
 }
 
+/// Aggregate FLOW collector diagnostics; no PIDs, addresses or executable paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FlowDiagnostics {
+    pub received: u64,
+    pub rejected_address: u64,
+    pub outside_scope: u64,
+    pub established: u64,
+    pub deleted: u64,
+    pub snapshot_failed: u64,
+    pub table_rejected: u64,
+    pub delete_miss: u64,
+    pub receive_error: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Stats {
     pub packets: u64,
@@ -426,6 +440,7 @@ pub struct Stats {
     pub app_scope_matched: u64,
     pub app_scope_excluded: u64,
     pub app_scope_unknown: u64,
+    pub flow_diagnostics: Option<FlowDiagnostics>,
     pub protocols: ProtocolStats,
     pub stop_reason: StopReason,
     pub drain_packets: u64,
