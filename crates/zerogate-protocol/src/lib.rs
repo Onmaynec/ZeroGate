@@ -826,7 +826,7 @@ mod tests {
         retry_v1.extend([0xaa; 16]);
         assert_eq!(quic(&retry_v1), Observation::QuicRetry);
 
-        let initial_v2 = [0xd0, 0x6b, 0x33, 0x43, 0xcf, 0, 0, 0, 0, 1, 0x01];
+        let initial_v2 = [0xd0, 0x6b, 0x33, 0x43, 0xcf, 0, 0, 0, 1, 0x01];
         assert_eq!(quic(&initial_v2), Observation::QuicInitial);
 
         let version_negotiation = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
