@@ -34,8 +34,8 @@ fn example_config_validates_json() {
 }
 #[test]
 fn dns_profile_is_udp_scoped_and_offline() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../profiles/dns-observe.toml");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles/dns-observe.toml");
     let x = command()
         .args(["config", "plan", "--config"])
         .arg(path)
