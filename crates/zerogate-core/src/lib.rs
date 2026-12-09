@@ -205,6 +205,9 @@ impl Config {
         self.targets().any(|t| t.matches(key))
     }
     pub fn matches_application(&self, identity: &ProcessIdentity) -> bool {
+        if identity.pid == 0 || identity.created_at == 0 {
+            return false;
+        }
         let Ok(executable) = normalize_executable_path(&identity.executable) else {
             return false;
         };
