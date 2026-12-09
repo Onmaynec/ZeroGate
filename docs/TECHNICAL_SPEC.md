@@ -327,3 +327,8 @@ Portable-режим хранит изменяемое состояние в яв
 ### Инкремент v0.3.0-alpha.3
 
 Issue #5: ограниченная SYN-anchored DNS-over-TCP диагностика при `tcp_reassembly`, отдельные счётчики и лимиты. См. [DNS Transport Diagnostics](architecture/DNS_TCP.md). Двунаправленная видимость и реальные испытания Windows остаются открытыми.
+
+
+### Инкремент v0.3.0-alpha.4
+
+FR-009: opt-in диагностика системного resolver и TCP/443 по IPv4/IPv6. Фиксированные endpoint, раздельные статусы, JSON-отчёт с версией и временем. TLS/HTTP/API/QUIC и пользовательские функции остаются not_tested; [контракт и ограничения](architecture/SERVICE_DIAGNOSTICS.md).
