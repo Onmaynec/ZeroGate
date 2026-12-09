@@ -66,7 +66,10 @@ fn application_scope_plan_is_offline_and_fail_open() {
     assert_eq!(v["process_scope_enabled"], true);
     assert_eq!(v["application_targets"].as_array().unwrap().len(), 2);
     assert_eq!(v["unknown_process_policy"], "direct");
-    assert!(v["process_flow_filter"].as_str().unwrap().contains("remotePort == 443"));
+    assert!(v["process_flow_filter"]
+        .as_str()
+        .unwrap()
+        .contains("remotePort == 443"));
 }
 
 #[test]
