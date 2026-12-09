@@ -33,6 +33,24 @@ fn example_config_validates_json() {
     assert_eq!(v["config"]["mode"], "observe");
 }
 #[test]
+fn dns_profile_is_udp_scoped_and_offline() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/dns-observe.toml");
+    let x = command()
+        .args(["config", "plan", "--config"])
+        .arg(path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["driver_loaded"], false);
+    assert_eq!(v["targets"][0]["transport"], "udp");
+    assert_eq!(v["targets"][0]["port"], 53);
+    assert!(v["filter"].as_str().unwrap().contains("udp"));
+}
+
+#[test]
 fn help_describes_limitations() {
     let x = command().arg("--help").output().unwrap();
     assert!(x.status.success());
