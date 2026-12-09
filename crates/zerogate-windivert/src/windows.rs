@@ -67,6 +67,7 @@ extern "system" {
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn FreeLibrary(module: Handle) -> Bool;
     fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
     fn CloseHandle(handle: Handle) -> Bool;
     fn CreateEventW(attr: *const c_void, manual: Bool, initial: Bool, name: *const u16) -> Handle;
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
@@ -358,6 +359,9 @@ impl Drop for ConsoleGuard {
 }
 fn acquire() -> Result<KernelHandle, BackendError> {
     let name = wide(OsStr::new(NAME));
+    // CreateMutexW leaves last-error unchanged when it creates a new object.
+    // Clear it first so a stale ERROR_ALREADY_EXISTS cannot reject a valid start.
+    unsafe { SetLastError(0) };
     let h = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     let code = error_code();
     if h.is_null() {

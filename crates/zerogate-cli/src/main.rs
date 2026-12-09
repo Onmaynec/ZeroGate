@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, process::ExitCode};
 use zerogate_core::{Config, RunMode, Transport};
 use zerogate_strategy::{Protocol, Strategy};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = r#"ZeroGate — Anti-DPI Core (alpha)
+const HELP: &str = r#"ZeroGate — Extended Transport (alpha)
 
 Использование:
   zerogate --version
@@ -326,7 +326,7 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 json!({"schema_version":1,"status":"stopped","strategy":strategy.as_ref().map(|s|&s.id),"stats":s}),
                 || {
                     println!("Перехват остановлен. Пакеты: {}; байты: {}; отправлено: {}; разобрано: {}; не разобрано: {}; активные потоки: {}; лимит потоков: {}",s.packets,s.bytes,s.forwarded,s.parsed,s.unparsed,s.active_flows,s.flow_limit_hits);
-                    println!("HTTP: {}; TLS ClientHello: {}; кандидаты QUIC: {}; вне области: {}; остановка: {:?}",s.protocols.http_requests,s.protocols.tls_client_hellos,s.protocols.quic_candidates,s.out_of_scope,s.stop_reason);
+                    println!("HTTP: {}; TLS ClientHello: {}; DNS: запросы {}, ответы {}, ошибки {}, truncated {}; QUIC: кандидаты {}, Initial {}, 0-RTT {}, Handshake {}, Retry {}, VN {}; вне области: {}; остановка: {:?}",s.protocols.http_requests,s.protocols.tls_client_hellos,s.protocols.dns_queries,s.protocols.dns_responses,s.protocols.dns_errors,s.protocols.dns_truncated,s.protocols.quic_candidates,s.protocols.quic_initial,s.protocols.quic_zero_rtt,s.protocols.quic_handshake,s.protocols.quic_retry,s.protocols.quic_version_negotiation,s.out_of_scope,s.stop_reason);
                     if let Some(r) = &s.reassembly {
                         println!(
                             "TCP-префиксы: HTTP {}; TLS {}; конфликты {}; лимит потоков {}",
