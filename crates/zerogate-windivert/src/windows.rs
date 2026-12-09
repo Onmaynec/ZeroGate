@@ -7,10 +7,19 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::Path,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use zerogate_core::{pump, Config, RunMode, Stats};
-use zerogate_platform::{BackendError, PacketBackend, Received};
+use zerogate_packet::{parse, FlowKey, Transport as PacketTransport};
+use zerogate_platform::{
+    normalize_executable_path, BackendError, PacketBackend, ProcessFlowTable, ProcessIdentity,
+    Received,
+};
 
 type Handle = *mut c_void;
 type Bool = i32;
@@ -55,11 +64,24 @@ type RecvEx = unsafe extern "C" fn(
     *mut u32,
     *mut Overlapped,
 ) -> Bool;
+type Recv = unsafe extern "C" fn(Handle, *mut c_void, u32, *mut u32, *mut Address) -> Bool;
 type Send = unsafe extern "C" fn(Handle, *const c_void, u32, *mut u32, *const Address) -> Bool;
 type Shutdown = unsafe extern "C" fn(Handle, i32) -> Bool;
 type Close = unsafe extern "C" fn(Handle) -> Bool;
 type Param = unsafe extern "C" fn(Handle, i32, u64) -> Bool;
 type GetParam = unsafe extern "C" fn(Handle, i32, *mut u64) -> Bool;
+type FileTimeWord = u32;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FileTime {
+    low: FileTimeWord,
+    high: FileTimeWord,
+}
+impl FileTime {
+    fn value(self) -> u64 {
+        (u64::from(self.high) << 32) | u64::from(self.low)
+    }
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -69,6 +91,23 @@ extern "system" {
     fn GetLastError() -> u32;
     fn SetLastError(code: u32);
     fn CloseHandle(handle: Handle) -> Bool;
+    fn OpenProcess(access: u32, inherit: Bool, process_id: u32) -> Handle;
+    fn GetProcessTimes(
+        process: Handle,
+        creation: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> Bool;
+    fn QueryFullProcessImageNameW(
+        process: Handle,
+        flags: u32,
+        image_name: *mut u16,
+        size: *mut u32,
+    ) -> Bool;
+    fn QueryPerformanceCounter(counter: *mut i64) -> Bool;
+    fn QueryPerformanceFrequency(frequency: *mut i64) -> Bool;
+    fn GetSystemTimePreciseAsFileTime(time: *mut FileTime);
     fn CreateEventW(attr: *const c_void, manual: Bool, initial: Bool, name: *const u16) -> Handle;
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
     fn ResetEvent(handle: Handle) -> Bool;
@@ -134,6 +173,7 @@ struct Api {
     _module: Module,
     open: Open,
     recv: RecvEx,
+    recv_sync: Recv,
     send: Send,
     shutdown: Shutdown,
     close: Close,
@@ -153,6 +193,7 @@ impl Api {
         Ok(Self {
             open: sym!("WinDivertOpen", Open),
             recv: sym!("WinDivertRecvEx", RecvEx),
+            recv_sync: sym!("WinDivertRecv", Recv),
             send: sym!("WinDivertSend", Send),
             shutdown: sym!("WinDivertShutdown", Shutdown),
             close: sym!("WinDivertClose", Close),
@@ -162,6 +203,304 @@ impl Api {
         })
     }
 }
+
+/// QPC -> FILETIME mapping used to reject a PID that was recycled after
+/// the FLOW event but before OpenProcess could snapshot it.
+#[derive(Clone, Copy)]
+struct EventClock {
+    qpc_base: i64,
+    frequency: i64,
+    filetime_base: u64,
+}
+impl EventClock {
+    fn capture() -> Result<Self, BackendError> {
+        let mut frequency = 0i64;
+        let mut before = 0i64;
+        let mut after = 0i64;
+        let mut wall = FileTime::default();
+        unsafe {
+            if QueryPerformanceFrequency(&mut frequency) == 0
+                || frequency <= 0
+                || QueryPerformanceCounter(&mut before) == 0
+            {
+                return Err(error("QueryPerformanceCounter", error_code()));
+            }
+            GetSystemTimePreciseAsFileTime(&mut wall);
+            if QueryPerformanceCounter(&mut after) == 0 {
+                return Err(error("QueryPerformanceCounter", error_code()));
+            }
+        }
+        let qpc_base = before.saturating_add(after.saturating_sub(before) / 2);
+        Ok(Self {
+            qpc_base,
+            frequency,
+            filetime_base: wall.value(),
+        })
+    }
+
+    fn filetime_at(self, qpc: i64) -> Option<u64> {
+        let ticks = qpc.checked_sub(self.qpc_base)?;
+        if ticks < 0 {
+            return None;
+        }
+        let delta = (ticks as u128)
+            .checked_mul(10_000_000)?
+            .checked_div(self.frequency as u128)?;
+        u64::try_from(u128::from(self.filetime_base).checked_add(delta)?).ok()
+    }
+}
+
+fn snapshot_process(pid: u32, event_qpc: i64, clock: EventClock) -> Option<ProcessIdentity> {
+    if pid == 0 {
+        return None;
+    }
+    let event_time = clock.filetime_at(event_qpc)?;
+    let process = unsafe { OpenProcess(0x1000, 0, pid) }; // PROCESS_QUERY_LIMITED_INFORMATION
+    if process.is_null() {
+        return None;
+    }
+    let _process = KernelHandle(process);
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    if unsafe {
+        GetProcessTimes(
+            process,
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let created_at = creation.value();
+    // If this PID now belongs to a process created after the event, it was reused.
+    if created_at == 0 || created_at > event_time {
+        return None;
+    }
+
+    let mut path = vec![0u16; 32_768];
+    let mut length = path.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) } == 0
+        || length == 0
+        || length as usize > path.len()
+    {
+        return None;
+    }
+    let image = String::from_utf16(&path[..length as usize]).ok()?;
+    let executable = normalize_executable_path(&image).ok()?;
+    Some(ProcessIdentity {
+        pid,
+        created_at,
+        executable,
+    })
+}
+
+fn flow_ip(raw: &[u8]) -> Option<std::net::IpAddr> {
+    if raw.len() != 16 {
+        return None;
+    }
+    let mut network = [0u8; 16];
+    for index in 0..4 {
+        let offset = index * 4;
+        let word = u32::from_le_bytes(raw.get(offset..offset + 4)?.try_into().ok()?);
+        network[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    let ipv6 = std::net::Ipv6Addr::from(network);
+    Some(
+        ipv6.to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(ipv6)),
+    )
+}
+
+fn flow_key_from_address(address: &Address) -> Option<(u64, u32, FlowKey)> {
+    // WINDIVERT_ADDRESS: Layer is bits 0..7, Event 8..15, Outbound bit 17.
+    if address.flags & 0xff != 2 || address.flags & (1 << 17) == 0 {
+        return None;
+    }
+    let details = &address.details;
+    let endpoint_id = u64::from_le_bytes(details.get(0..8)?.try_into().ok()?);
+    let pid = u32::from_le_bytes(details.get(16..20)?.try_into().ok()?);
+    let local = flow_ip(details.get(20..36)?)?;
+    let remote = flow_ip(details.get(36..52)?)?;
+    let local_port = u16::from_le_bytes(details.get(52..54)?.try_into().ok()?);
+    let remote_port = u16::from_le_bytes(details.get(54..56)?.try_into().ok()?);
+    let transport = match *details.get(56)? {
+        6 => PacketTransport::Tcp,
+        17 => PacketTransport::Udp,
+        _ => return None,
+    };
+    Some((
+        endpoint_id,
+        pid,
+        FlowKey {
+            source: local,
+            destination: remote,
+            source_port: local_port,
+            destination_port: remote_port,
+            transport,
+        },
+    ))
+}
+
+struct FlowMonitor {
+    handle: usize,
+    shutdown: Shutdown,
+    close: Close,
+    join: Option<JoinHandle<()>>,
+    table: Arc<Mutex<ProcessFlowTable>>,
+    running: Arc<AtomicBool>,
+}
+impl FlowMonitor {
+    fn start(
+        dir: &Path,
+        config: Config,
+        shutdown: Shutdown,
+        close: Close,
+    ) -> Result<Self, BackendError> {
+        let table = Arc::new(Mutex::new(ProcessFlowTable::new(
+            4096,
+            Duration::from_secs(300),
+            Instant::now(),
+        )));
+        let running = Arc::new(AtomicBool::new(false));
+        let worker_table = Arc::clone(&table);
+        let worker_running = Arc::clone(&running);
+        let dir = dir.to_path_buf();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize, String>>(1);
+        let join = thread::Builder::new()
+            .name("zerogate-flow-attribution".into())
+            .spawn(move || {
+                let init = (|| -> Result<(VerifiedFiles, Api, Handle, EventClock), String> {
+                    let files = verified_files(&dir).map_err(|e| e.to_string())?;
+                    let api = Api::load(&files).map_err(|e| e.to_string())?;
+                    let clock = EventClock::capture().map_err(|e| e.to_string())?;
+                    let filter = CString::new(config.flow_filter().map_err(|e| e.to_string())?)
+                        .map_err(|_| "Некорректный FLOW filter".to_owned())?;
+                    // FLOW requires SNIFF | RECV_ONLY. It receives metadata events, not packets.
+                    let handle = unsafe { (api.open)(filter.as_ptr(), 2, 0, 0x1 | 0x4) };
+                    if handle == INVALID_HANDLE || handle.is_null() {
+                        return Err(error("WinDivertOpen(FLOW)", error_code()).to_string());
+                    }
+                    Ok((files, api, handle, clock))
+                })();
+
+                let (files, api, handle, clock) = match init {
+                    Ok(value) => value,
+                    Err(message) => {
+                        let _ = ready_tx.send(Err(message));
+                        return;
+                    }
+                };
+                worker_running.store(true, Ordering::Release);
+                if ready_tx.send(Ok(handle as usize)).is_err() {
+                    unsafe {
+                        (api.shutdown)(handle, 1);
+                        (api.close)(handle);
+                    }
+                    worker_running.store(false, Ordering::Release);
+                    return;
+                }
+
+                loop {
+                    let mut address: Address = unsafe { zeroed() };
+                    let ok = unsafe {
+                        (api.recv_sync)(handle, null_mut(), 0, null_mut(), &mut address)
+                    };
+                    if ok == 0 {
+                        if error_code() == ERROR_NO_DATA {
+                            break;
+                        }
+                        // Any unexpected collector error disables attribution for this run.
+                        break;
+                    }
+                    let event = (address.flags >> 8) & 0xff;
+                    if event != 1 && event != 2 {
+                        continue;
+                    }
+                    let Some((endpoint_id, pid, key)) = flow_key_from_address(&address) else {
+                        continue;
+                    };
+                    if !config.matches_flow(key) {
+                        continue;
+                    }
+                    if let Ok(mut table) = worker_table.lock() {
+                        let now = Instant::now();
+                        match event {
+                            1 => {
+                                let identity = snapshot_process(pid, address.stamp, clock);
+                                let _ = table.established(key, endpoint_id, identity, now);
+                            }
+                            2 => {
+                                let _ = table.deleted(key, endpoint_id, now);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                worker_running.store(false, Ordering::Release);
+                if let Ok(mut table) = worker_table.lock() {
+                    table.clear();
+                }
+                drop(files);
+                drop(api);
+                // The handle is closed by FlowMonitor after the worker has stopped.
+            })
+            .map_err(|e| BackendError(format!("Не удалось запустить FLOW collector: {e}")))?;
+
+        let handle = match ready_rx.recv() {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(message)) => {
+                let _ = join.join();
+                return Err(BackendError(message));
+            }
+            Err(_) => {
+                let _ = join.join();
+                return Err(BackendError("FLOW collector завершился до инициализации".into()));
+            }
+        };
+        Ok(Self {
+            handle,
+            shutdown,
+            close,
+            join: Some(join),
+            table,
+            running,
+        })
+    }
+
+    fn identity_for_packet(&self, packet: &[u8]) -> Option<ProcessIdentity> {
+        if !self.running.load(Ordering::Acquire) {
+            return None;
+        }
+        let key = parse(packet).ok()?.flow;
+        let mut table = self.table.lock().ok()?;
+        table.lookup(key, Instant::now())
+    }
+}
+impl Drop for FlowMonitor {
+    fn drop(&mut self) {
+        unsafe {
+            (self.shutdown)(self.handle as Handle, 1);
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        unsafe {
+            (self.close)(self.handle as Handle);
+        }
+        self.running.store(false, Ordering::Release);
+        if let Ok(mut table) = self.table.lock() {
+            table.clear();
+        }
+    }
+}
+
 struct Native {
     api: Api,
     handle: Handle,
@@ -170,9 +509,12 @@ struct Native {
     last: Option<Address>,
     mode: RunMode,
     stopping: bool,
+    flow_monitor: Option<FlowMonitor>,
 }
 impl Drop for Native {
     fn drop(&mut self) {
+        // Stop and join the FLOW worker while both WinDivert DLL references are alive.
+        self.flow_monitor.take();
         unsafe {
             (self.api.close)(self.handle);
         }
@@ -184,6 +526,13 @@ impl Native {
             .map_err(|_| BackendError("Некорректный фильтр".into()))?;
         let files = verified_files(dir)?;
         let api = Api::load(&files)?;
+        // Start metadata collection before the NETWORK handle so new flows are not missed
+        // merely because the packet receiver opened first.
+        let flow_monitor = if config.applications.is_empty() {
+            None
+        } else {
+            Some(FlowMonitor::start(dir, config.clone(), api.shutdown, api.close)?)
+        };
         let event = unsafe { CreateEventW(null(), 1, 0, null()) };
         if event.is_null() {
             return Err(error("CreateEventW", error_code()));
@@ -206,6 +555,7 @@ impl Native {
             last: None,
             mode: config.mode,
             stopping: false,
+            flow_monitor,
         };
         let mut major = 0;
         let mut minor = 0;
@@ -295,6 +645,11 @@ impl PacketBackend for Native {
             return Ok(Received::Timeout);
         }
         self.receive_error(code)
+    }
+    fn process_identity(&mut self, packet: &[u8]) -> Option<ProcessIdentity> {
+        self.flow_monitor
+            .as_ref()?
+            .identity_for_packet(packet)
     }
     fn forward(&mut self, packet: &[u8]) -> Result<(), BackendError> {
         if self.mode != RunMode::Passthrough {
