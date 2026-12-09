@@ -521,7 +521,7 @@ pub fn pump<B: PacketBackend>(
                                 continue;
                             }
                             if !config.applications.is_empty() {
-                                match backend.process_identity(packet) {
+                                match backend.process_identity(info.flow) {
                                     Some(identity) if config.matches_application(&identity) => {
                                         stats.app_scope_matched =
                                             stats.app_scope_matched.saturating_add(1);
@@ -596,7 +596,7 @@ mod tests {
             self.sent.push(p.to_vec());
             Ok(())
         }
-        fn process_identity(&mut self, _packet: &[u8]) -> Option<ProcessIdentity> {
+        fn process_identity(&mut self, _flow: FlowKey) -> Option<ProcessIdentity> {
             self.identity.clone()
         }
         fn stop_receiving(&mut self) -> Result<(), BackendError> {
