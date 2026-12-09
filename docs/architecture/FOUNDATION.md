@@ -9,9 +9,9 @@
 | `zerogate-packet` | Проверяемый разбор IPv4/IPv6, TCP/UDP, ключ потока |
 | `zerogate-protocol` | Ограниченное наблюдение HTTP/TLS, DNS/UDP и QUIC v1/v2 long-header |
 | `zerogate-strategy` | Проверка ZGS v1, SemVer, канала и транспортов |
-| `zerogate-platform` | Абстракция приёма, возврата пакета и завершения |
-| `zerogate-core` | TOML, генерация ограниченного фильтра, Flow Tracker, сетевой цикл |
-| `zerogate-windivert` | Адаптер DLL/драйвера для Windows x64 |
+| `zerogate-platform` | Контракт backend, нормализация EXE и bounded process-flow correlation |
+| `zerogate-core` | TOML, IP/port filter, app allowlist, Flow Tracker и сетевой цикл |
+| `zerogate-windivert` | NETWORK backend и отдельный read-only FLOW metadata collector для Windows x64 |
 | `zerogate-cli` | CLI, коды завершения, JSON и агрегированные отчёты |
 
 ## Контракт перехвата
@@ -20,9 +20,13 @@
 - `observe`: WinDivert SNIFF + RECV_ONLY, исходный трафик не задерживается движком; результаты наблюдения могут быть неполными при перегрузке.
 - `passthrough`: только явно выбранный пользователем режим. Захваченный пакет отправляется с исходными байтами и метаданными до разбора. Ошибка парсера сама по себе не блокирует пакет.
 - Очереди WinDivert: 512 пакетов, 500 мс, 2 МиБ. Парсер ограничивает IPv6-цепочку восемью поддерживаемыми расширениями. Неподдерживаемые пакеты не классифицируются. Движок не собирает полный TCP-поток и не выполняет дефрагментацию. Опционально собирается начальный TCP-префикс согласно отдельному модулю.
-- Flow Tracker — ограниченный кеш ключей L3/L4 (до 4096), удаление по TTL и FIN/RST; не является TCP state machine. Нет сопоставления с PID или приложениями. При заполнении новые ключи не сохраняются, но пакеты не изменяются.
+- Базовый Flow Tracker остаётся ограниченным кешем ключей L3/L4 (до 4096), удаление по TTL и FIN/RST; он не является TCP state machine. Для app allowlist добавлен отдельный ProcessFlowTable: outbound 5-tuple → endpoint ID → ProcessIdentity, лимит 4096 tuple/8 endpoint, TTL 300 секунд, unknown при конфликте и overflow. Позднее удаление старого endpoint не удаляет новую запись.
 - Диагностика протоколов ограничена пакетами в выбранной области: HTTP/1.x до 8192 байт, TLS ClientHello до 16384 байт, структурная проверка DNS UDP/53 и QUIC v1/v2 long-header. ECH означает лишь наличие расширения (включая GREASE); QUIC классифицируется по заголовку, без дешифрования и проверки целостности Retry. Live-счётчики видят только исходящее направление. Нет полноценной реконструкции UDP/DNS или QUIC-соединения.
 - Никаких логов с телами пакетов; итоговые метрики агрегированы. Никаких удалённых запросов от сетевого ядра.
+
+## Process-aware scope
+
+При непустом `applications` запускается отдельный FLOW-layer collector до NETWORK handle. Его фильтр ограничен outbound remotePort/protocol из сетевых целей; точный IP проверяется в user mode. Снимок процесса содержит PID, FILETIME создания и полный нормализованный путь EXE. Неизвестная/неоднозначная identity не проходит app scope. Подробности и ограничения: [Process-aware Scope](PROCESS_AWARE_SCOPE.md).
 
 ## Windows backend
 
@@ -34,6 +38,6 @@
 
 Локальные стратегии проверяются до запуска backend. В живом режиме разрешена только операция direct; автономная лаборатория поддерживает экспериментальные tcp_split и tcp_chunk. Подробнее: [ZGS](../ZGS.md).
 
-## Вне области v0.3.0-alpha.1
+## Вне области v0.3.0-alpha.2
 
-DNS-over-TCP, DNS-прокси, QUIC short headers/decryption/full connection tracking, двунаправленная видимость, политика по приложениям (PID/process attribution), функциональные проверки сервисов, модифицирующие DPI-стратегии, сетевое обновление ZGS, адаптация, служба Windows и поддержка дополнительных ОС. Не публиковать утверждения о разблокировке YouTube, Discord или Telegram на основании этой сборки.
+DNS-over-TCP, DNS-прокси, QUIC short headers/decryption/full connection tracking, двунаправленная видимость, полная per-app firewall/routing и enforcement стратегий, SOCKET-layer attribution, process-tree/inherited-handle attribution, цифровая проверка EXE, функциональные проверки сервисов, модифицирующие DPI-стратегии, сетевое обновление ZGS, адаптация, служба Windows и поддержка дополнительных ОС. Реальная приёмка FLOW collector на Windows 10/11 остаётся обязательной. Не публиковать утверждения о разблокировке YouTube, Discord или Telegram на основании этой сборки.
