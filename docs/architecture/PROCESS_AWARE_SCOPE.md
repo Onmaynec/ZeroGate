@@ -46,10 +46,10 @@ QPC timestamp события сопоставляется с FILETIME. Если 
 
 ```toml
 [[applications]]
-executable = 'C:\\Program Files\\Vendor\\browser.exe'
+executable = 'C:\Program Files\Vendor\browser.exe'
 
 [[applications]]
-executable = 'C:\\Program Files\\Vendor\\browser-helper.exe'
+executable = 'C:\Program Files\Vendor\browser-helper.exe'
 ```
 
 Разрешается до 32 уникальных абсолютных путей к EXE. Пути сравниваются без учёта регистра. Выбор basename, wildcard и относительных путей запрещён. Конфигурация остаётся привязанной к точному сетевому профилю: приложение AND (одна из заданных троек IP/порт/transport).
