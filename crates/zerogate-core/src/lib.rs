@@ -172,7 +172,9 @@ impl Config {
         for app in &self.applications {
             let normalized = normalize_executable_path(&app.executable)?;
             if !app_paths.insert(normalized) {
-                return Err("Повтор приложения в allowlist (пути сравниваются без учёта регистра)".into());
+                return Err(
+                    "Повтор приложения в allowlist (пути сравниваются без учёта регистра)".into(),
+                );
             }
         }
         let mut seen = HashSet::new();
@@ -212,8 +214,7 @@ impl Config {
             return false;
         };
         self.applications.iter().any(|app| {
-            normalize_executable_path(&app.executable)
-                .is_ok_and(|expected| expected == executable)
+            normalize_executable_path(&app.executable).is_ok_and(|expected| expected == executable)
         })
     }
     /// FLOW-layer filter: ограничивает сбор process metadata портами/протоколами
@@ -232,9 +233,7 @@ impl Config {
         pairs.sort_unstable();
         let clauses = pairs
             .into_iter()
-            .map(|(port, protocol)| {
-                format!("(remotePort == {port} and protocol == {protocol})")
-            })
+            .map(|(port, protocol)| format!("(remotePort == {port} and protocol == {protocol})"))
             .collect::<Vec<_>>()
             .join(" or ");
         Ok(format!("outbound and ({clauses})"))
