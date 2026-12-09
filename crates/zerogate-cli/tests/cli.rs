@@ -280,7 +280,15 @@ fn probe_plan_is_offline_and_explicit() {
 #[test]
 fn https_plan_does_not_launch_curl_or_access_network() {
     let x = command()
-        .args(["probe", "plan", "--service", "telegram", "--https", "on", "--json"])
+        .args([
+            "probe",
+            "plan",
+            "--service",
+            "telegram",
+            "--https",
+            "on",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(x.status.success());

@@ -217,7 +217,8 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let endpoints = connectivity::endpoints(service).map_err(|e| CliError::new(2, e))?;
             let budget =
                 connectivity::timeout(o.get("--timeout-ms")).map_err(|e| CliError::new(2, e))?;
-            let https = connectivity::https_enabled(o.get("--https")).map_err(|e| CliError::new(2, e))?;
+            let https =
+                connectivity::https_enabled(o.get("--https")).map_err(|e| CliError::new(2, e))?;
             if args[1] == "plan" {
                 emit(
                     o.json,
@@ -259,11 +260,15 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 }
                 println!("HTTP API, QUIC и функции сервисов не проверены.");
             });
-            Ok(if report.all_endpoints_tcp_reachable && report.all_endpoints_https_responded.unwrap_or(true) {
-                0
-            } else {
-                6
-            })
+            Ok(
+                if report.all_endpoints_tcp_reachable
+                    && report.all_endpoints_https_responded.unwrap_or(true)
+                {
+                    0
+                } else {
+                    6
+                },
+            )
         }
         "status" => {
             let o = Options::parse(&args[1..], &[])?;

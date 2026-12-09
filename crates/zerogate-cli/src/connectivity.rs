@@ -385,7 +385,10 @@ fn https_probe(endpoint: Endpoint, addr: SocketAddr, budget: Duration) -> HttpsC
         return HttpsCheck::unavailable(Status::ToolUnavailable);
     };
     let started = Instant::now();
-    let mut command = Command::new(path);
+    let mut command = Command::new(&path);
+    if let Some(directory) = path.parent() {
+        command.current_dir(directory);
+    }
     command
         .args(curl_args(endpoint, addr, budget))
         .stdin(Stdio::null())
@@ -486,9 +489,9 @@ pub fn run(endpoints: &[Endpoint], budget: Duration, version: &'static str, http
         });
     let all_endpoints_https_responded = https.then(|| {
         !endpoints.is_empty()
-            && endpoints.iter().all(|e| {
-                e.https_ipv4.http_status.is_some() || e.https_ipv6.http_status.is_some()
-            })
+            && endpoints
+                .iter()
+                .all(|e| e.https_ipv4.http_status.is_some() || e.https_ipv6.http_status.is_some())
     });
     Report {
         schema_version: 2,
@@ -521,17 +524,27 @@ mod tests {
         assert_eq!(forbidden.tls, Status::Ok);
         assert_eq!(forbidden.http_head, Status::HttpError);
         assert_eq!(forbidden.http_status, Some(403));
-        assert_eq!(classify_https(Some(60), b"200", 20).tls, Status::CertificateError);
+        assert_eq!(
+            classify_https(Some(60), b"200", 20).tls,
+            Status::CertificateError
+        );
         assert_eq!(classify_https(Some(35), b"000", 20).tls, Status::TlsError);
         assert_eq!(classify_https(Some(28), b"000", 20).tls, Status::Timeout);
-        assert_eq!(classify_https(Some(0), b"000", 20).tls, Status::Indeterminate);
+        assert_eq!(
+            classify_https(Some(0), b"000", 20).tls,
+            Status::Indeterminate
+        );
         assert_eq!(classify_https(Some(0), b"200extra", 20).http_status, None);
     }
 
     #[test]
     fn https_arguments_are_fixed_and_no_redirects_or_insecure_mode() {
         let endpoint = endpoints("discord").unwrap()[0];
-        let args = curl_args(endpoint, "[2606:4700::1]:443".parse().unwrap(), Duration::from_millis(500));
+        let args = curl_args(
+            endpoint,
+            "[2606:4700::1]:443".parse().unwrap(),
+            Duration::from_millis(500),
+        );
         assert_eq!(args[0], "--disable");
         assert!(args.contains(&"--head".to_string()));
         assert!(args.contains(&"discord.com:443:[2606:4700::1]".to_string()));
