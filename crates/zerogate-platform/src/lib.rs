@@ -79,7 +79,8 @@ pub fn normalize_executable_path(value: &str) -> Result<String, String> {
             part.is_empty()
                 || *part == "."
                 || *part == ".."
-                || part.ends_with([' ', '.'])
+                || part.ends_with(' ')
+                || part.ends_with('.')
                 || part.contains(':')
         })
     {
