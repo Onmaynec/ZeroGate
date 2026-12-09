@@ -563,7 +563,8 @@ impl FlowMonitor {
                     };
                     stats.received = stats.received.saturating_add(1);
                     let event = (address.flags >> 8) & 0xff;
-                    let Some((endpoint_id, parent_id, pid, key)) = flow_key_from_address(&address) else {
+                    let Some((endpoint_id, parent_id, pid, key)) = flow_key_from_address(&address)
+                    else {
                         stats.rejected_address = stats.rejected_address.saturating_add(1);
                         continue;
                     };
@@ -579,11 +580,13 @@ impl FlowMonitor {
                                     .map_err(|_| SnapshotFailure::Clock)
                                     .and_then(|clock| snapshot_process(pid, address.stamp, clock));
                                 stats.established = stats.established.saturating_add(1);
-                                let relation = table.parent_relation(key, endpoint_id, parent_id, now);
+                                let relation =
+                                    table.parent_relation(key, endpoint_id, parent_id, now);
                                 record_parent_relation(&mut stats, relation);
                                 // PID 4 is only an observation; never an attribution rule.
                                 if pid == 4 {
-                                    stats.established_pid4 = stats.established_pid4.saturating_add(1);
+                                    stats.established_pid4 =
+                                        stats.established_pid4.saturating_add(1);
                                     if snapshot.is_err() {
                                         stats.failed_pid4 = stats.failed_pid4.saturating_add(1);
                                     }
@@ -597,38 +600,38 @@ impl FlowMonitor {
                                 };
                                 let failed = identity.is_none();
                                 let outcome = table.established_with_parent(
-                                    key, endpoint_id, parent_id, identity, now,
+                                    key,
+                                    endpoint_id,
+                                    parent_id,
+                                    identity,
+                                    now,
                                 );
                                 let counter = match outcome {
-                                        EstablishOutcome::Inserted => continue,
-                                        EstablishOutcome::AdditionalEndpoint => {
-                                            if failed {
-                                                stats.additional_snapshot_failed =
-                                                    stats.additional_snapshot_failed.saturating_add(1);
-                                            }
-                                            if pid == 4 {
-                                                stats.additional_pid4 =
-                                                    stats.additional_pid4.saturating_add(1);
-                                            }
-                                            if matches!(
-                                                relation,
-                                                ParentRelation::ObservedParent
-                                                    | ParentRelation::ObservedChild
-                                                    | ParentRelation::SharedParent
-                                            ) {
-                                                stats.additional_parent_linked =
-                                                    stats.additional_parent_linked.saturating_add(1);
-                                            }
-                                            &mut stats.additional_endpoint
+                                    EstablishOutcome::Inserted => continue,
+                                    EstablishOutcome::AdditionalEndpoint => {
+                                        if failed {
+                                            stats.additional_snapshot_failed =
+                                                stats.additional_snapshot_failed.saturating_add(1);
                                         }
-                                        EstablishOutcome::Duplicate => {
-                                            &mut stats.duplicate_endpoint
+                                        if pid == 4 {
+                                            stats.additional_pid4 =
+                                                stats.additional_pid4.saturating_add(1);
                                         }
-                                        EstablishOutcome::Conflict => {
-                                            &mut stats.conflicting_endpoint
+                                        if matches!(
+                                            relation,
+                                            ParentRelation::ObservedParent
+                                                | ParentRelation::ObservedChild
+                                                | ParentRelation::SharedParent
+                                        ) {
+                                            stats.additional_parent_linked =
+                                                stats.additional_parent_linked.saturating_add(1);
                                         }
-                                        EstablishOutcome::Rejected => &mut stats.table_rejected,
-                                    };
+                                        &mut stats.additional_endpoint
+                                    }
+                                    EstablishOutcome::Duplicate => &mut stats.duplicate_endpoint,
+                                    EstablishOutcome::Conflict => &mut stats.conflicting_endpoint,
+                                    EstablishOutcome::Rejected => &mut stats.table_rejected,
+                                };
                                 *counter = counter.saturating_add(1);
                             }
                             2 => {
@@ -1140,15 +1143,33 @@ mod process_flow_tests {
 
     #[test]
     fn process_image_errors_are_distinct_and_labels_are_not_executables() {
-        assert_eq!(decode_process_image(&[], 0), Err(SnapshotFailure::PathLength));
-        assert_eq!(decode_process_image(&[65], 2), Err(SnapshotFailure::PathLength));
-        assert_eq!(decode_process_image(&[0xd800], 1), Err(SnapshotFailure::PathUtf16));
+        assert_eq!(
+            decode_process_image(&[], 0),
+            Err(SnapshotFailure::PathLength)
+        );
+        assert_eq!(
+            decode_process_image(&[65], 2),
+            Err(SnapshotFailure::PathLength)
+        );
+        assert_eq!(
+            decode_process_image(&[0xd800], 1),
+            Err(SnapshotFailure::PathUtf16)
+        );
         let system: Vec<u16> = "System".encode_utf16().collect();
-        assert_eq!(decode_process_image(&system, system.len()), Err(SnapshotFailure::PathSystemLabel));
+        assert_eq!(
+            decode_process_image(&system, system.len()),
+            Err(SnapshotFailure::PathSystemLabel)
+        );
         let relative: Vec<u16> = "app.exe".encode_utf16().collect();
-        assert_eq!(decode_process_image(&relative, relative.len()), Err(SnapshotFailure::PathValidation));
+        assert_eq!(
+            decode_process_image(&relative, relative.len()),
+            Err(SnapshotFailure::PathValidation)
+        );
         let absolute: Vec<u16> = r"C:\Apps\One.EXE".encode_utf16().collect();
-        assert_eq!(decode_process_image(&absolute, absolute.len()).unwrap(), r"c:\apps\one.exe");
+        assert_eq!(
+            decode_process_image(&absolute, absolute.len()).unwrap(),
+            r"c:\apps\one.exe"
+        );
     }
 
     #[test]

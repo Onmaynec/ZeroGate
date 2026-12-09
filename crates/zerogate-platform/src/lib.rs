@@ -545,19 +545,34 @@ mod tests {
         let now = Instant::now();
         let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
         let owner = identity(10, 100, r"C:\Apps\one.exe");
-        assert_eq!(table.parent_relation(key(), 2, 1, now), ParentRelation::Unobserved);
+        assert_eq!(
+            table.parent_relation(key(), 2, 1, now),
+            ParentRelation::Unobserved
+        );
         assert_eq!(
             table.established_with_parent(key(), 2, 1, None, now),
             EstablishOutcome::Inserted
         );
-        assert_eq!(table.parent_relation(key(), 1, 0, now), ParentRelation::ObservedChild);
-        assert_eq!(table.parent_relation(key(), 3, 1, now), ParentRelation::SharedParent);
-        assert_eq!(table.parent_relation(key(), 4, 4, now), ParentRelation::SelfReference);
+        assert_eq!(
+            table.parent_relation(key(), 1, 0, now),
+            ParentRelation::ObservedChild
+        );
+        assert_eq!(
+            table.parent_relation(key(), 3, 1, now),
+            ParentRelation::SharedParent
+        );
+        assert_eq!(
+            table.parent_relation(key(), 4, 4, now),
+            ParentRelation::SelfReference
+        );
         assert_eq!(
             table.established_with_parent(key(), 1, 0, Some(owner.clone()), now),
             EstablishOutcome::AdditionalEndpoint
         );
-        assert_eq!(table.parent_relation(key(), 3, 1, now), ParentRelation::ObservedParent);
+        assert_eq!(
+            table.parent_relation(key(), 3, 1, now),
+            ParentRelation::ObservedParent
+        );
         assert_eq!(table.lookup_detail(key(), now), FlowLookup::Ambiguous);
         assert!(table.deleted(key(), 2, now));
         assert_eq!(table.lookup_detail(key(), now), FlowLookup::Known(owner));
@@ -569,7 +584,10 @@ mod tests {
         let later = now + Duration::from_millis(150);
         let mut table = ProcessFlowTable::new(8, Duration::from_millis(100), now);
         assert!(table.established(key(), 1, Some(identity(10, 100, r"C:\a.exe")), now));
-        assert_eq!(table.parent_relation(key(), 2, 1, later), ParentRelation::Unobserved);
+        assert_eq!(
+            table.parent_relation(key(), 2, 1, later),
+            ParentRelation::Unobserved
+        );
         assert_eq!(
             table.established_with_parent(key(), 2, 1, None, later),
             EstablishOutcome::Inserted
