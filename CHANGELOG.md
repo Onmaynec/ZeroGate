@@ -1,5 +1,12 @@
 # История изменений
 
+## [0.3.0-alpha.7] — Flow Correlation & Passthrough Reliability
+
+- Повторы с одинаковой проверенной identity идемпотентны; несколько endpoint с полностью одинаковыми PID, creation time и executable допускают однозначную диагностическую identity. Любой неизвестный или конфликтующий endpoint блокирует attribution. Конфликт на одном endpoint сохраняет unknown до удаления/expiry; PID reuse и разные процессы не объединяются.
+- Исправлена проверка TTL при lookup между периодическими prune.
+- Добавлены счётчики duplicate/additional/conflicting endpoint, шесть причин snapshot failure и шесть исходов lookup. Существующие агрегаты сохранены; нет PID, IP, путей или payload в отчёте.
+- Подтверждение alpha.6: scoped Observe 80/80/40 matched/excluded/unknown; scoped Passthrough 200/200 forwarded, 200 unknown, 80 established, 40 deleted и 40 snapshot failures. Источник повторов и эффективность alpha.7 ещё требуют физического теста. Live direct forwarding не менялся.
+
 ## [0.3.0-alpha.6] — Windows Compatibility & Process Attribution Fix
 
 - ASCII и вычисление default destination в теле скрипта, UseBasicParsing; CI проверяет PowerShell 5.1 без параметра и 7 с явным параметром.
