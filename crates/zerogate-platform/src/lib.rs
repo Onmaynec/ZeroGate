@@ -1,7 +1,13 @@
-//! Контракт сетевого backend. Внутренние метаданные платформы остаются в адаптере.
+//! Контракты сетевого backend и безопасная корреляция процессов с сетевыми потоками.
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::{
+    collections::HashMap,
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::{Duration, Instant},
+};
+use zerogate_packet::{FlowKey, Transport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -27,11 +33,344 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
+/// Минимальный снимок владельца потока. Путь нормализован и не пишется в метрики.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    /// Windows FILETIME creation timestamp (100 ns ticks since 1601-01-01 UTC).
+    pub created_at: u64,
+    pub executable: String,
+}
+
+/// Нормализует абсолютный Windows-путь к EXE без обращения к файловой системе.
+/// Имя файла без полного пути намеренно не принимается.
+pub fn normalize_executable_path(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
+        return Err("Путь приложения пустой, слишком длинный или содержит управляющие символы".into());
+    }
+    let mut path = value.replace('/', "\\");
+    if path.to_ascii_lowercase().starts_with(r"\\?\unc\") {
+        path = format!(r"\\{}", &path[8..]);
+    } else if path.starts_with(r"\\?\") {
+        path = path[4..].to_owned();
+    }
+    if path.len() > 1024 || path.contains('*') || path.contains('?') {
+        return Err("Маски и wildcard в пути приложения запрещены".into());
+    }
+
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\';
+    let unc = path.starts_with(r"\\") && !path.starts_with(r"\\.\");
+    if !drive && !unc {
+        return Err("Нужен абсолютный Windows-путь к EXE (C:\\... или \\\\server\\share\\...)".into());
+    }
+
+    let parts: Vec<&str> = if drive {
+        path[3..].split('\\').collect()
+    } else {
+        path[2..].split('\\').collect()
+    };
+    if parts.len() < if drive { 1 } else { 3 }
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || *part == "."
+                || *part == ".."
+                || part.ends_with([' ', '.'])
+                || part.contains(':')
+        })
+    {
+        return Err("Путь приложения содержит недопустимый компонент".into());
+    }
+    if !path.to_ascii_lowercase().ends_with(".exe") {
+        return Err("Область приложения должна указывать на полный путь к .exe".into());
+    }
+    Ok(path.to_lowercase())
+}
+
+#[derive(Debug, Clone)]
+struct EndpointOwner {
+    identity: Option<ProcessIdentity>,
+}
+
+#[derive(Debug)]
+struct FlowGroup {
+    owners: HashMap<u64, EndpointOwner>,
+    overflow: bool,
+    last_seen: Instant,
+}
+
+/// Таблица сопоставления 5-tuple -> endpoint -> process identity.
+///
+/// При повторном использовании tuple старое событие удаления не может удалить
+/// новую запись: удаление всегда проверяет EndpointId. Если один tuple одновременно
+/// принадлежит нескольким endpoint, lookup возвращает None до снятия неоднозначности.
+#[derive(Debug)]
+pub struct ProcessFlowTable {
+    entries: HashMap<FlowKey, FlowGroup>,
+    max: usize,
+    max_endpoints_per_tuple: usize,
+    ttl: Duration,
+    last_cleanup: Instant,
+}
+
+impl ProcessFlowTable {
+    pub fn new(max: usize, ttl: Duration, now: Instant) -> Self {
+        let max = max.clamp(1, 4096);
+        Self {
+            entries: HashMap::with_capacity(max),
+            max,
+            max_endpoints_per_tuple: 8,
+            ttl,
+            last_cleanup: now,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn prune(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.last_seen) < self.ttl);
+        self.last_cleanup = now;
+    }
+
+    fn cleanup_if_due(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_cleanup) >= Duration::from_secs(1) {
+            self.prune(now);
+        }
+    }
+
+    /// Добавляет FLOW_ESTABLISHED. None identity сохраняет endpoint как неизвестный,
+    /// не позволяя случайно приписать tuple другому процессу.
+    pub fn established(
+        &mut self,
+        key: FlowKey,
+        endpoint_id: u64,
+        identity: Option<ProcessIdentity>,
+        now: Instant,
+    ) -> bool {
+        self.cleanup_if_due(now);
+        if endpoint_id == 0 {
+            return false;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max {
+            return false;
+        }
+        let group = self.entries.entry(key).or_insert_with(|| FlowGroup {
+            owners: HashMap::new(),
+            overflow: false,
+            last_seen: now,
+        });
+        group.last_seen = now;
+        if !group.owners.contains_key(&endpoint_id)
+            && group.owners.len() >= self.max_endpoints_per_tuple
+        {
+            group.overflow = true;
+            return false;
+        }
+        group
+            .owners
+            .insert(endpoint_id, EndpointOwner { identity });
+        true
+    }
+
+    /// FLOW_DELETED удаляет только тот endpoint, которому принадлежит событие.
+    pub fn deleted(&mut self, key: FlowKey, endpoint_id: u64, now: Instant) -> bool {
+        self.cleanup_if_due(now);
+        let Some(group) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        group.last_seen = now;
+        let removed = group.owners.remove(&endpoint_id).is_some();
+        if group.owners.is_empty() && !group.overflow {
+            self.entries.remove(&key);
+        }
+        removed
+    }
+
+    /// Возвращает владельца только при единственном однозначном endpoint.
+    pub fn lookup(&mut self, key: FlowKey, now: Instant) -> Option<ProcessIdentity> {
+        self.cleanup_if_due(now);
+        let group = self.entries.get_mut(&key)?;
+        group.last_seen = now;
+        if group.overflow || group.owners.len() != 1 {
+            return None;
+        }
+        group.owners.values().next()?.identity.clone()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Буфер принадлежит движку; backend обязан вернуть фактическую длину.
 pub trait PacketBackend {
-    /// Буфер принадлежит движку; backend обязан вернуть фактическую длину.
     fn receive(&mut self, buffer: &mut [u8]) -> Result<Received, BackendError>;
     /// В режиме passthrough отправляет только последний полученный пакет.
     fn forward(&mut self, packet: &[u8]) -> Result<(), BackendError>;
+    /// Возвращает identity только если платформа однозначно сопоставила пакет потоку.
+    /// Отсутствие результата всегда трактуется как unknown/fail-open.
+    fn process_identity(&mut self, _packet: &[u8]) -> Option<ProcessIdentity> {
+        None
+    }
     /// Прекращает приём новых пакетов. Повторный вызов допустим.
     fn stop_receiving(&mut self) -> Result<(), BackendError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn key() -> FlowKey {
+        FlowKey {
+            source: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            destination: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            source_port: 51000,
+            destination_port: 443,
+            transport: Transport::Tcp,
+        }
+    }
+
+    fn identity(pid: u32, created_at: u64, executable: &str) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            created_at,
+            executable: normalize_executable_path(executable).unwrap(),
+        }
+    }
+
+    #[test]
+    fn normalizes_absolute_paths_and_extended_unc_paths() {
+        assert_eq!(
+            normalize_executable_path(r"c:/Program Files/Browser/Browser.EXE").unwrap(),
+            r"c:\program files\browser\browser.exe"
+        );
+        assert_eq!(
+            normalize_executable_path(r"\\?\UNC\server\share\app.exe").unwrap(),
+            r"\\server\share\app.exe"
+        );
+        assert_eq!(
+            normalize_executable_path(r"\\?\C:\Tools\app.exe").unwrap(),
+            r"c:\tools\app.exe"
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_non_absolute_application_paths() {
+        for path in [
+            "browser.exe",
+            r"bin\browser.exe",
+            r"C:\tools\..\browser.exe",
+            r"C:\tools\.\browser.exe",
+            r"C:\tools\*.exe",
+            r"C:\tools\browser.dll",
+            r"\\.\PhysicalDrive0.exe",
+            "",
+        ] {
+            assert!(normalize_executable_path(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn exact_tuple_and_endpoint_are_required_for_lookup() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
+        let owner = identity(120, 100, r"C:\Apps\browser.exe");
+        assert!(table.established(key(), 900, Some(owner.clone()), now));
+        assert_eq!(table.lookup(key(), now), Some(owner));
+        assert!(table.lookup(FlowKey { destination_port: 80, ..key() }, now).is_none());
+        assert!(table.deleted(key(), 900, now));
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn late_delete_cannot_remove_reused_tuple_or_pid() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
+        let old = identity(120, 100, r"C:\Apps\old.exe");
+        let new = identity(120, 200, r"C:\Apps\new.exe");
+        assert!(table.established(key(), 900, Some(old), now));
+        assert!(table.established(key(), 901, Some(new.clone()), now));
+        assert!(table.lookup(key(), now).is_none());
+        assert!(table.deleted(key(), 900, now));
+        assert_eq!(table.lookup(key(), now), Some(new));
+        assert!(!table.deleted(key(), 900, now));
+    }
+
+    #[test]
+    fn concurrent_same_tuple_is_unknown_until_ambiguous_owner_closes() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
+        let first = identity(10, 100, r"C:\Apps\one.exe");
+        let second = identity(11, 200, r"C:\Apps\two.exe");
+        assert!(table.established(key(), 1, Some(first.clone()), now));
+        assert!(table.established(key(), 2, Some(second), now));
+        assert!(table.lookup(key(), now).is_none());
+        assert!(table.deleted(key(), 2, now));
+        assert_eq!(table.lookup(key(), now), Some(first));
+    }
+
+    #[test]
+    fn unknown_owner_never_falls_back_to_another_endpoint() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
+        let owner = identity(10, 100, r"C:\Apps\one.exe");
+        assert!(table.established(key(), 1, Some(owner), now));
+        assert!(table.established(key(), 2, None, now));
+        assert!(table.lookup(key(), now).is_none());
+        assert!(table.deleted(key(), 2, now));
+        assert!(table.lookup(key(), now).is_some());
+    }
+
+    #[test]
+    fn bounded_table_does_not_evict_active_entries() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(1, Duration::from_secs(60), now);
+        assert!(table.established(key(), 1, Some(identity(1, 1, r"C:\a.exe")), now));
+        let other = FlowKey {
+            source: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ..key()
+        };
+        assert!(!table.established(other, 2, Some(identity(2, 2, r"C:\b.exe")), now));
+        assert_eq!(table.lookup(key(), now).unwrap().pid, 1);
+    }
+
+    #[test]
+    fn overflow_and_expiry_fail_closed() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(1, Duration::from_secs(2), now);
+        assert!(table.established(key(), 1, Some(identity(1, 1, r"C:\a.exe")), now));
+        for endpoint in 2..=10 {
+            let _ = table.established(key(), endpoint, Some(identity(endpoint as u32, endpoint, r"C:\b.exe")), now);
+        }
+        assert!(table.lookup(key(), now).is_none());
+        table.prune(now + Duration::from_secs(3));
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn ipv6_udp_is_a_distinct_flow_key() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
+        let key = FlowKey {
+            source: IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()),
+            destination: IpAddr::V6("2001:db8::2".parse::<Ipv6Addr>().unwrap()),
+            source_port: 5353,
+            destination_port: 53,
+            transport: Transport::Udp,
+        };
+        assert!(table.established(key, 2, Some(identity(2, 2, r"C:\Apps\dns.exe")), now));
+        assert_eq!(table.lookup(key, now).unwrap().pid, 2);
+    }
 }
