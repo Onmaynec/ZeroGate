@@ -6,7 +6,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Статус-alpha-orange)
-![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.1-blue)
+![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.2-blue)
 
 ZeroGate — открытый проект на Rust для локальной избирательной обработки сетевого трафика. Основной сценарий — прямое подключение без обязательной VPN-подписки. Альтернативные маршруты через доверенные прокси являются дополнительной функцией.
 
@@ -16,6 +16,7 @@ ZeroGate — открытый проект на Rust для локальной �
 - Диагностика UDP/DNS и структурная классификация QUIC v1/v2.
 - Автоматический и ручной выбор сетевых стратегий.
 - Собственный декларативный формат ZGS и независимые обновления стратегий.
+- Process-aware scope: точная привязка outbound flow к выбранному Windows EXE.
 - Правила для выбранных приложений и ресурсов.
 - CLI и опциональная служба Windows.
 - Встроенная исследовательская лаборатория.
@@ -30,6 +31,7 @@ ZeroGate — открытый проект на Rust для локальной �
 - [План проверок](docs/TEST_PLAN.md) — план испытаний и критерии выпуска.
 - [Формат ZGS v1](docs/ZGS.md) — локальные стратегии и проверка совместимости.
 - [Extended Transport](docs/architecture/EXTENDED_TRANSPORT.md) — DNS/UDP, QUIC и границы диагностики.
+- [Process-aware Scope](docs/architecture/PROCESS_AWARE_SCOPE.md) — WinDivert FLOW, PID reuse, endpoint correlation и fail-open.
 - [История изменений](CHANGELOG.md).
 
 ## Дорожная карта
@@ -49,9 +51,11 @@ ZeroGate — открытый проект на Rust для локальной �
 
 ## Текущее состояние
 
-Разрабатывается **v0.3.0-alpha.1 — Extended Transport**. В дополнение к TCP/HTTP/TLS-диагностике добавлена ограниченная структурная проверка DNS поверх UDP/53: запросы, ответы, RCODE, TC-флаг, длины секций и безопасная обработка compression pointers. Для QUIC v1/v2 распознаются long-header Initial, 0-RTT, Handshake, Retry и Version Negotiation с проверкой CID и длины пакета. В JSON-отчёт добавлены агрегированные счётчики; имена DNS, RDATA и содержимое QUIC не сохраняются. Live-фильтр пока видит только исходящее направление, поэтому входящие ответы DNS и серверные QUIC-пакеты не входят в эти счётчики.
+Разрабатывается **v0.3.0-alpha.2 — Process-aware Network Scope**. Поверх Extended Transport добавлена привязка выбранных outbound flow к полному абсолютному пути EXE. Windows FLOW collector получает PID, endpoint ID и 5-tuple; ProcessIdentity включает FILETIME создания процесса и нормализованный путь. Таблица ограничена по размеру и TTL, защищена от позднего FLOW_DELETED, PID reuse и конфликтующих endpoint. Неоднозначная идентичность становится unknown/direct.
 
-Добавлен пример `profiles/dns-observe.toml` для сухого планирования UDP/53. QUIC остаётся диагностикой заголовков без дешифрования, короткие заголовки не классифицируются, DNS-over-TCP и per-app routing ещё не реализованы. В живом режиме разрешена только `direct` (Observe или Passthrough); экспериментальные операции остаются автономными. Эта сборка не подтверждает обход блокировок или доступность конкретных сервисов.
+Добавлен пример `profiles/app-observe.toml` и offline `config plan`, показывающий FLOW filter и политику unknown=direct. App scope ограничивает диагностику; он не блокирует и не перенаправляет трафик. В Passthrough исходные байты возвращаются до проверки process identity. Уже существующие соединения, первый пакет до FLOW event и shared/inherited sockets могут быть unknown. Путь процесса и PID не попадают в отчёты.
+
+DNS/UDP и QUIC v1/v2 остаются read-only диагностикой. Live режим всё ещё разрешает только `direct` (Observe/Passthrough); реальные испытания WinDivert на Windows 10/11 с несколькими процессами ещё не выполнены. Эта сборка не подтверждает обход блокировок или доступность конкретных сервисов.
 
 ### Сборка и безопасная проверка
 
@@ -65,6 +69,7 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 .\target\x86_64-pc-windows-msvc\release\zerogate.exe strategy validate --strategy profiles/strategies/baseline.direct.toml --json
 .\target\x86_64-pc-windows-msvc\release\zerogate.exe config plan --config profiles/multi-target.toml --strategy profiles/strategies/baseline.direct.toml --json
 .\target\x86_64-pc-windows-msvc\release\zerogate.exe config plan --config profiles/dns-observe.toml --json
+.\target\x86_64-pc-windows-msvc\release\zerogate.exe config plan --config profiles/app-observe.toml --json
 ```
 
 В portable-архиве находится `zerogate.exe`. Для подготовки официального драйвера используйте PowerShell из каталога архива:
