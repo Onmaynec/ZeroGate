@@ -599,9 +599,8 @@ mod tests {
         packet[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
         packet[6] = 17;
         packet[7] = 64;
-        packet[8..24].copy_from_slice(&[
-            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-        ]);
+        packet[8..24]
+            .copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
         packet[24..40].copy_from_slice(&[
             0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
         ]);
@@ -875,10 +874,7 @@ mod tests {
         assert_eq!(quic_varint(&[0x01], 0), Ok((1, 1)));
         assert_eq!(quic_varint(&[0x40, 0x01], 0), Ok((1, 2)));
         assert_eq!(quic_varint(&[0x80, 0, 0, 1], 0), Ok((1, 4)));
-        assert_eq!(
-            quic_varint(&[0xc0, 0, 0, 0, 0, 0, 0, 1], 0),
-            Ok((1, 8))
-        );
+        assert_eq!(quic_varint(&[0xc0, 0, 0, 0, 0, 0, 0, 1], 0), Ok((1, 8)));
         assert_eq!(quic_varint(&[0x40], 0), Err(Observation::Incomplete));
     }
 
