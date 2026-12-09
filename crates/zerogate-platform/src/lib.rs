@@ -4,6 +4,7 @@
 use std::{
     collections::HashMap,
     fmt,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use zerogate_packet::FlowKey;
@@ -38,7 +39,7 @@ pub struct ProcessIdentity {
     pub pid: u32,
     /// Windows FILETIME creation timestamp (100 ns ticks since 1601-01-01 UTC).
     pub created_at: u64,
-    pub executable: String,
+    pub executable: Arc<str>,
 }
 
 /// Нормализует абсолютный Windows-путь к EXE без обращения к файловой системе.
@@ -247,7 +248,7 @@ mod tests {
         ProcessIdentity {
             pid,
             created_at,
-            executable: normalize_executable_path(executable).unwrap(),
+            executable: normalize_executable_path(executable).unwrap().into(),
         }
     }
 
