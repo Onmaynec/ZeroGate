@@ -221,7 +221,7 @@ pub trait PacketBackend {
     fn forward(&mut self, packet: &[u8]) -> Result<(), BackendError>;
     /// Возвращает identity только если платформа однозначно сопоставила пакет потоку.
     /// Отсутствие результата всегда трактуется как unknown/fail-open.
-    fn process_identity(&mut self, _packet: &[u8]) -> Option<ProcessIdentity> {
+    fn process_identity(&mut self, _flow: FlowKey) -> Option<ProcessIdentity> {
         None
     }
     /// Прекращает приём новых пакетов. Повторный вызов допустим.
