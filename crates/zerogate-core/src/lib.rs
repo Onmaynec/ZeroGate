@@ -223,13 +223,13 @@ impl Config {
             return self
                 .normalized_applications
                 .iter()
-                .any(|expected| expected == &identity.executable);
+                .any(|expected| expected == identity.executable.as_ref());
         }
         // Configs constructed programmatically (rather than Config::load) may
         // not have the cache populated; this path is not used in the packet hot path.
         self.applications.iter().any(|app| {
             normalize_executable_path(&app.executable)
-                .is_ok_and(|expected| expected == identity.executable)
+                .is_ok_and(|expected| expected == identity.executable.as_ref())
         })
     }
     /// FLOW-layer filter: ограничивает сбор process metadata портами/протоколами
@@ -627,12 +627,14 @@ mod tests {
             pid: 42,
             created_at: 100,
             executable: normalize_executable_path(r"c:\program files\browser\BROWSER.EXE")
-                .unwrap(),
+                .unwrap()
+                .into(),
         };
         assert!(c.matches_application(&matching));
         let other = ProcessIdentity {
             executable: normalize_executable_path(r"C:\Program Files\Browser\helper.exe")
-                .unwrap(),
+                .unwrap()
+                .into(),
             ..matching.clone()
         };
         assert!(!c.matches_application(&other));
@@ -655,7 +657,7 @@ mod tests {
         m.identity = Some(ProcessIdentity {
             pid: 100,
             created_at: 1,
-            executable: normalize_executable_path(r"C:\Apps\other.exe").unwrap(),
+            executable: normalize_executable_path(r"C:\Apps\other.exe").unwrap().into(),
         });
         let stats = pump(&mut m, &c, || false).unwrap();
         assert_eq!(stats.forwarded, 1);
@@ -684,7 +686,7 @@ mod tests {
         m.identity = Some(ProcessIdentity {
             pid: 101,
             created_at: 200,
-            executable: normalize_executable_path(r"c:\apps\BROWSER.exe").unwrap(),
+            executable: normalize_executable_path(r"c:\apps\BROWSER.exe").unwrap().into(),
         });
         let stats = pump(&mut m, &c, || false).unwrap();
         assert!(stats.application_scope_enabled);
