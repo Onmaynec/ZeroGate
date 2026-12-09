@@ -1,0 +1,81 @@
+# Process-aware Network Scope — v0.3.0-alpha.2
+
+## Назначение
+
+FR-007 добавляет привязку выбранных сетевых потоков к конкретным Windows-приложениям. App scope — дополнительное условие поверх существующей точной тройки IP/порт/транспорт. Пустой список `applications` полностью сохраняет прежнее поведение.
+
+## Почему используется FLOW layer
+
+На NETWORK layer WinDivert отдаёт пакет и сетевые метаданные, но не PID. Поэтому ZeroGate открывает отдельный read-only `WINDIVERT_LAYER_FLOW` collector только при непустом allowlist приложений. FLOW layer сообщает события создания/удаления соединений и process ID; сами пакеты и payload на этом слое не перехватываются.
+
+FLOW filter ограничен исходящими событиями и парами remotePort/protocol, присутствующими в профиле. После получения события ZeroGate повторно проверяет точный destination IP, порт и транспорт в user mode. Сбор метаданных не запускается для всех пакетов: сетевой NETWORK filter остаётся ограниченным точными IP/порт/transport-целями профиля.
+
+WinDivert не отдаёт PID для уже существующих flow events до открытия FLOW handle. Поэтому collector запускается до NETWORK handle. Первое событие всё равно может обогнать запись в таблицу; первый пакет без готовой записи считается unknown.
+
+## Идентичность процесса
+
+Для FLOW event ZeroGate получает:
+
+- PID из `Flow.ProcessId`;
+- endpoint ID;
+- outbound 5-tuple (local/remote address, local/remote port, protocol);
+- timestamp события на часах QueryPerformanceCounter.
+
+Процесс открывается с `PROCESS_QUERY_LIMITED_INFORMATION`. Снимок включает FILETIME создания процесса и полный путь из `QueryFullProcessImageNameW`. Путь нормализуется к абсолютному Windows-пути, сравнение не учитывает регистр. Basename, relative path, wildcard и путь не к `.exe` отклоняются.
+
+QPC timestamp события сопоставляется с FILETIME. Если процесс, который сейчас владеет PID, был создан позже FLOW event, запись отклоняется как вероятный PID reuse. Недоступный процесс, неизвестный путь, нулевой PID или ошибка проверки дают unknown, а не совпадение.
+
+В runtime-метриках не сохраняются PID, путь, имя приложения или история соединений.
+
+## Корреляция и гонки
+
+Таблица ключуется полным outbound 5-tuple. Каждая запись содержит endpoint IDs и снимки ProcessIdentity.
+
+- FLOW_ESTABLISHED добавляет endpoint; новая запись не вытесняет активные при заполнении таблицы.
+- FLOW_DELETED удаляет только соответствующий endpoint ID. Запоздалое удаление старого endpoint не может удалить новую запись с тем же tuple.
+- Если один tuple одновременно относится к нескольким endpoint, lookup становится ambiguous и возвращает unknown, пока конфликт не исчезнет.
+- Если процесс нельзя идентифицировать, endpoint сохраняется как unknown, чтобы не приписать tuple соседнему процессу.
+- Таблица ограничена 4096 tuple, 8 endpoint на tuple и TTL 300 секунд. Переполнение, overflow и истечение TTL приводят к unknown.
+- После ошибки FLOW collector таблица очищается, а все последующие lookup возвращают unknown.
+
+Эти правила намеренно предпочитают ложный пропуск выбранного приложения ложному включению чужого процесса.
+
+## Конфигурация
+
+Пример: `profiles/app-observe.toml`.
+
+```toml
+[[applications]]
+executable = 'C:\\Program Files\\Vendor\\browser.exe'
+
+[[applications]]
+executable = 'C:\\Program Files\\Vendor\\browser-helper.exe'
+```
+
+Разрешается до 32 уникальных абсолютных путей к EXE. Пути сравниваются без учёта регистра. Выбор basename, wildcard и относительных путей запрещён. Конфигурация остаётся привязанной к точному сетевому профилю: приложение AND (одна из заданных троек IP/порт/transport).
+
+`config plan` показывает обычный NETWORK filter, ограниченный FLOW metadata filter, число выбранных EXE и политику unknown=direct. Команда не загружает драйвер.
+
+## Поведение live режима
+
+Текущая версия ZeroGate всё ещё разрешает только `direct` в Observe/Passthrough. App scope в этом инкременте:
+
+- ограничивает протокольную диагностику и будущий контекст стратегии;
+- считает matched, excluded и unknown пакеты раздельно;
+- не блокирует, не перенаправляет и не модифицирует трафик;
+- в Passthrough возвращает исходные байты до проверки приложения, в том числе пакеты невыбранных и unknown процессов.
+
+Это не полноценная per-app firewall/routing реализация и не доказательство того, что невыбранное приложение никогда не будет кратковременно перехвачено: NETWORK layer не содержит PID. Пакеты по точным IP/порт/transport целям могут кратковременно проходить через ZeroGate и возвращаться без изменений.
+
+## Ограничения
+
+- Только исходящие TCP/UDP IPv4/IPv6 flow, совпадающие с сетевыми целями профиля.
+- Уже существующие соединения, созданные до старта FLOW collector, unknown до появления новой записи.
+- Гонка между FLOW event и первым NETWORK packet может сделать первый пакет unknown.
+- WinDivert сообщает процесс, создавший flow. Унаследованный или совместно используемый сокет не позволяет достоверно различать каждого потребителя; неоднозначность не разрешается предположением.
+- Не реализованы SOCKET-layer policy, inbound per-app attribution, process tree inheritance, цифровая подпись/хеширование бинарника и гарантированная идентификация при гонке PID reuse до OpenProcess.
+- Реальные испытания на Windows 10/11 с многопроцессным браузером и helper-процессами обязательны. CI cross-build не заменяет такую приёмку.
+
+## Автоматические проверки
+
+Unit tests покрывают нормализацию пути, запрет basename/wildcard/traversal, точное сравнение путей, endpoint reuse, PID reuse, позднее FLOW_DELETED, конфликтующие endpoint, unknown owner, переполнение, TTL и IPv4/IPv6 TCP/UDP ключи. Core tests проверяют app matched/excluded/unknown и неизменность Passthrough. CLI test проверяет offline plan без загрузки драйвера.
