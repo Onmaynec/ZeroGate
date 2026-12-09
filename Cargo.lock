@@ -350,8 +350,8 @@ version = "0.3.0-alpha.2"
 dependencies = [
  "sha2",
  "zerogate-core",
- "zerogate-platform",
  "zerogate-packet",
+ "zerogate-platform",
 ]
 
 [[package]]
