@@ -433,9 +433,7 @@ fn dns(data: &[u8]) -> Observation {
 fn quic_varint(data: &[u8], offset: usize) -> Result<(u64, usize), Observation> {
     let first = *data.get(offset).ok_or(Observation::Incomplete)?;
     let width = 1usize << (first >> 6);
-    let end = offset
-        .checked_add(width)
-        .ok_or(Observation::Malformed)?;
+    let end = offset.checked_add(width).ok_or(Observation::Malformed)?;
     let bytes = data.get(offset..end).ok_or(Observation::Incomplete)?;
     let mut value = u64::from(bytes[0] & 0x3f);
     for byte in &bytes[1..] {
@@ -832,7 +830,10 @@ mod tests {
         assert_eq!(quic(&initial_v2), Observation::QuicInitial);
 
         let version_negotiation = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        assert_eq!(quic(&version_negotiation), Observation::QuicVersionNegotiation);
+        assert_eq!(
+            quic(&version_negotiation),
+            Observation::QuicVersionNegotiation
+        );
     }
 
     #[test]
@@ -840,7 +841,10 @@ mod tests {
         assert_eq!(quic(&[0x40, 0, 0, 0, 1, 0, 0]), Observation::Unknown);
         assert_eq!(quic(&[0xc0, 0, 0, 0]), Observation::Incomplete);
         assert_eq!(quic(&[0xc0, 0, 0, 0, 1, 21]), Observation::Malformed);
-        assert_eq!(quic(&[0xc0, 0, 0, 0, 1, 0, 0, 0, 2, 0]), Observation::Incomplete);
+        assert_eq!(
+            quic(&[0xc0, 0, 0, 0, 1, 0, 0, 0, 2, 0]),
+            Observation::Incomplete
+        );
         assert_eq!(quic(&[0xc0, 0, 0, 0, 9, 0, 0]), Observation::Unknown);
     }
     #[test]
