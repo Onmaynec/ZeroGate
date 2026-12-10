@@ -6,7 +6,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Статус-alpha-orange)
-![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.8-blue)
+![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.9-blue)
 
 ZeroGate — открытый проект на Rust для локальной избирательной обработки сетевого трафика. Основной сценарий — прямое подключение без обязательной VPN-подписки. Альтернативные маршруты через доверенные прокси являются дополнительной функцией.
 
@@ -51,6 +51,8 @@ ZeroGate — открытый проект на Rust для локальной �
 | v1.0.0 | Stable Release |
 
 ## Текущее состояние
+
+**v0.3.0-alpha.9 — Correlation Hardening & Scope Consistency**: свежий immutable allowlist на запуск, абсолютный TTL группы FLOW без продления по пакетам/повторам/удалениям, консервативный отказ при Endpoint ID 0, повторная проверка состояния FLOW collector. Alpha.8 объединена после CI, физический тест отложен; scoped Passthrough attribution по-прежнему не подтверждён. Новых live-операций нет.
 
 **v0.3.0-alpha.8 — Process Identity & Endpoint Provenance**: раздельная диагностика получения пути процесса, PID 4 как наблюдаемый числовой признак (не правило идентификации), агрегированные отношения ParentEndpointId внутри одного tuple и исправление просроченной группы при новом FLOW_ESTABLISHED. На alpha.7 Passthrough 200/200 forwarded, 40 дополнительных endpoint, 40 ошибок пути и 160 ambiguous lookup. Связь с системным процессом и устранение отказа пока не подтверждены; unknown/direct сохраняется.
 

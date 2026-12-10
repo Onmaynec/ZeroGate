@@ -104,7 +104,8 @@ struct EndpointOwner {
 struct FlowGroup {
     owners: HashMap<u64, EndpointOwner>,
     overflow: bool,
-    last_seen: Instant,
+    invalid_endpoint: bool,
+    created_at: Instant,
 }
 
 /// Outcome of a single establishment observation. Conflicting evidence never wins.
@@ -135,6 +136,7 @@ pub enum FlowLookup {
     UnknownOwner,
     Ambiguous,
     Overflow,
+    InvalidEndpoint,
 }
 
 /// Таблица сопоставления 5-tuple -> endpoint -> process identity.
@@ -142,6 +144,7 @@ pub enum FlowLookup {
 /// При повторном использовании tuple старое событие удаления не может удалить
 /// новую запись: удаление всегда проверяет EndpointId. Если один tuple одновременно
 /// принадлежит нескольким endpoint, lookup требует одинаковую проверенную identity всех владельцев.
+/// TTL is an absolute group lifetime; packet lookups and events do not refresh it.
 #[derive(Debug)]
 pub struct ProcessFlowTable {
     entries: HashMap<FlowKey, FlowGroup>,
@@ -173,7 +176,7 @@ impl ProcessFlowTable {
 
     pub fn prune(&mut self, now: Instant) {
         self.entries
-            .retain(|_, entry| now.saturating_duration_since(entry.last_seen) < self.ttl);
+            .retain(|_, entry| now.saturating_duration_since(entry.created_at) < self.ttl);
         self.last_cleanup = now;
     }
 
@@ -218,7 +221,7 @@ impl ProcessFlowTable {
         let group = self
             .entries
             .get(&key)
-            .filter(|group| now.saturating_duration_since(group.last_seen) < self.ttl);
+            .filter(|group| now.saturating_duration_since(group.created_at) < self.ttl);
         if let Some(group) = group {
             if parent_id != 0 && group.owners.contains_key(&parent_id) {
                 return ParentRelation::ObservedParent;
@@ -256,15 +259,12 @@ impl ProcessFlowTable {
         now: Instant,
     ) -> EstablishOutcome {
         self.cleanup_if_due(now);
-        if endpoint_id == 0 {
-            return EstablishOutcome::Rejected;
-        }
         let parent_id = (parent_id != 0 && parent_id != endpoint_id).then_some(parent_id);
         // Never revive an expired group's owners on a new establishment.
         if self
             .entries
             .get(&key)
-            .is_some_and(|group| now.saturating_duration_since(group.last_seen) >= self.ttl)
+            .is_some_and(|group| now.saturating_duration_since(group.created_at) >= self.ttl)
         {
             self.entries.remove(&key);
         }
@@ -274,9 +274,15 @@ impl ProcessFlowTable {
         let group = self.entries.entry(key).or_insert_with(|| FlowGroup {
             owners: HashMap::new(),
             overflow: false,
-            last_seen: now,
+            invalid_endpoint: false,
+            created_at: now,
         });
-        group.last_seen = now;
+        // A malformed establishment on this tuple must not leave a known
+        // owner usable. Endpoint zero cannot be tracked or deleted safely.
+        if endpoint_id == 0 {
+            group.invalid_endpoint = true;
+            return EstablishOutcome::Rejected;
+        }
         if let Some(owner) = group.owners.get_mut(&endpoint_id) {
             // Parent metadata is diagnostic only; inconsistent reports are not linked.
             if owner.parent_id != parent_id {
@@ -312,12 +318,19 @@ impl ProcessFlowTable {
     /// FLOW_DELETED удаляет только тот endpoint, которому принадлежит событие.
     pub fn deleted(&mut self, key: FlowKey, endpoint_id: u64, now: Instant) -> bool {
         self.cleanup_if_due(now);
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|group| now.saturating_duration_since(group.created_at) >= self.ttl)
+        {
+            self.entries.remove(&key);
+            return false;
+        }
         let Some(group) = self.entries.get_mut(&key) else {
             return false;
         };
-        group.last_seen = now;
         let removed = group.owners.remove(&endpoint_id).is_some();
-        if group.owners.is_empty() && !group.overflow {
+        if group.owners.is_empty() && !group.overflow && !group.invalid_endpoint {
             self.entries.remove(&key);
         }
         removed
@@ -337,11 +350,13 @@ impl ProcessFlowTable {
             return FlowLookup::Missing;
         };
         // Check this entry's deadline even between periodic prune calls.
-        if now.saturating_duration_since(group.last_seen) >= self.ttl {
+        if now.saturating_duration_since(group.created_at) >= self.ttl {
             self.entries.remove(&key);
             return FlowLookup::Missing;
         }
-        group.last_seen = now;
+        if group.invalid_endpoint {
+            return FlowLookup::InvalidEndpoint;
+        }
         if group.overflow {
             return FlowLookup::Overflow;
         }
@@ -604,6 +619,62 @@ mod tests {
             table.lookup_detail(key(), now + Duration::from_millis(150)),
             FlowLookup::Missing
         );
+    }
+
+    #[test]
+    fn packet_lookups_and_late_deletes_do_not_extend_identity_lifetime() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_millis(100), now);
+        let owner = identity(10, 100, r"C:\a.exe");
+        assert!(table.established(key(), 1, Some(owner.clone()), now));
+        let later = now + Duration::from_millis(90);
+        assert_eq!(table.lookup(key(), later), Some(owner.clone()));
+        assert!(!table.deleted(key(), 99, later));
+        assert_eq!(
+            table.established_detail(key(), 1, Some(owner), later),
+            EstablishOutcome::Duplicate
+        );
+        assert_eq!(
+            table.lookup_detail(key(), now + Duration::from_millis(110)),
+            FlowLookup::Missing
+        );
+    }
+
+    #[test]
+    fn expired_deletion_does_not_revive_other_owners() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_millis(100), now);
+        let owner = identity(10, 100, r"C:\a.exe");
+        assert!(table.established(key(), 1, Some(owner), now));
+        assert!(table.established(key(), 2, None, now));
+        let later = now + Duration::from_millis(110);
+        assert!(!table.deleted(key(), 2, later));
+        assert_eq!(table.lookup_detail(key(), later), FlowLookup::Missing);
+    }
+
+    #[test]
+    fn invalid_endpoint_taints_tuple_until_expiry() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_millis(100), now);
+        let owner = identity(10, 100, r"C:\a.exe");
+        assert!(table.established(key(), 1, Some(owner.clone()), now));
+        assert!(!table.established(key(), 0, None, now));
+        assert_eq!(table.lookup_detail(key(), now), FlowLookup::InvalidEndpoint);
+        assert!(table.deleted(key(), 1, now));
+        assert!(table.established(key(), 2, Some(owner.clone()), now));
+        assert_eq!(table.lookup_detail(key(), now), FlowLookup::InvalidEndpoint);
+        let later = now + Duration::from_millis(110);
+        assert!(table.established(key(), 3, Some(owner.clone()), later));
+        assert_eq!(table.lookup_detail(key(), later), FlowLookup::Known(owner));
+    }
+
+    #[test]
+    fn invalid_first_endpoint_cannot_be_silently_replaced() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
+        assert!(!table.established(key(), 0, None, now));
+        assert!(table.established(key(), 1, Some(identity(10, 100, r"C:\a.exe")), now));
+        assert_eq!(table.lookup_detail(key(), now), FlowLookup::InvalidEndpoint);
     }
 
     #[test]

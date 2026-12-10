@@ -679,13 +679,15 @@ impl FlowMonitor {
         // Release the table before acquiring diagnostics: the worker locks in the
         // opposite direction. Lookup failure never blocks direct forwarding.
         let result = if self.running.load(Ordering::Acquire) {
-            self.table
-                .lock()
-                .ok()
-                .map(|mut table| table.lookup_detail(key, Instant::now()))
+            self.table.lock().ok().and_then(|mut table| {
+                self.running
+                    .load(Ordering::Acquire)
+                    .then(|| table.lookup_detail(key, Instant::now()))
+            })
         } else {
             None
         };
+        let result = result.filter(|_| self.running.load(Ordering::Acquire));
         if let Ok(mut stats) = self.diagnostics.lock() {
             let counter = match &result {
                 Some(FlowLookup::Known(_)) => &mut stats.lookup_known,
@@ -693,6 +695,7 @@ impl FlowMonitor {
                 Some(FlowLookup::UnknownOwner) => &mut stats.lookup_unknown_owner,
                 Some(FlowLookup::Ambiguous) => &mut stats.lookup_ambiguous,
                 Some(FlowLookup::Overflow) => &mut stats.lookup_overflow,
+                Some(FlowLookup::InvalidEndpoint) => &mut stats.lookup_invalid_endpoint,
                 None => &mut stats.lookup_unavailable,
             };
             *counter = counter.saturating_add(1);
