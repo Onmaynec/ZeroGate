@@ -1,5 +1,12 @@
 # История изменений
 
+## [0.3.0-alpha.12] — Independent Attribution & Evidence Architecture
+
+- Независимый opt-in IP Helper sampler через GetExtendedTcpTable: только IPv4 TCP ESTABLISHED с exact scope, bounded 4 MiB API buffer, максимум 4096 scoped rows, свежий снимок с TTL 250 ms; ошибки не заменяются старым снимком. Worker не использует WinDivert и не блокирует пакетный цикл на сборе.
+- Отдельный диагностический Evidence Resolver: corroborated / mixed candidate corroborated / disagreement / independent only / flow only / no evidence / unresolved conflict / independent unavailable / flow unavailable. Смешанный PID4 кандидат никогда не превращает Ambiguous в Known. Старые счётчики и direct forwarding сохранены.
+- Config opt-in, CLI plan, агрегированный independent_diagnostics, offline research compare с проверкой согласованности счётчиков и одинаковых видимых настроек; regression tests на конфликты, PID reuse, точный tuple, TTL, malformed row buffer и ограничения профиля.
+- ETW lab и протокол сравнения в docs; live ETW decoding/correlation, доказательство артефакта и изменение политики атрибуции отложены до физических данных. Не добавлен режим Drop, не изменены дескрипторы.
+
 ## [0.3.0-alpha.11] — Socket Evidence & Attribution Architecture
 
 - Новый opt-in SOCKET CONNECT metadata collector (SNIFF | RECV_ONLY), только TCP и app scope, портовый фильтр плюс точная проверка цели; по умолчанию выключен. Не открывает SOCKET policy и не отправляет данные.

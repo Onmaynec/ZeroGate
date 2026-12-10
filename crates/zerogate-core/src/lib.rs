@@ -119,6 +119,9 @@ pub struct Config {
     /// Opt-in read-only TCP SOCKET evidence; never changes attribution.
     #[serde(default)]
     pub socket_evidence: bool,
+    /// Opt-in independent IPv4 TCP owner-table research (diagnostic only).
+    #[serde(default)]
+    pub independent_evidence: bool,
     /// Пустой список сохраняет прежний режим без app-фильтра.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applications: Vec<ApplicationTarget>,
@@ -143,6 +146,7 @@ impl Config {
             additional_targets: Vec::new(),
             tcp_reassembly: false,
             socket_evidence: false,
+            independent_evidence: false,
             applications: Vec::new(),
         }
     }
@@ -178,6 +182,14 @@ impl Config {
                 || !self.targets().any(|t| t.transport == Transport::Tcp))
         {
             return Err("socket_evidence requires an application scope and a TCP target".into());
+        }
+        if self.independent_evidence
+            && (self.applications.is_empty()
+                || self
+                    .targets()
+                    .any(|t| !t.target.is_ipv4() || t.transport != Transport::Tcp))
+        {
+            return Err("independent_evidence requires app scope and only IPv4 TCP targets".into());
         }
         let mut seen = HashSet::new();
         for target in self.targets() {
@@ -494,6 +506,15 @@ pub struct FlowDiagnostics {
     pub socket_unverified: u64,
     pub socket_later_than_flow: u64,
     pub socket_unavailable: u64,
+    pub evidence_corroborated: u64,
+    pub evidence_mixed_candidate_corroborated: u64,
+    pub evidence_disagreement: u64,
+    pub evidence_independent_only: u64,
+    pub evidence_flow_only: u64,
+    pub evidence_no_evidence: u64,
+    pub evidence_unresolved_conflict: u64,
+    pub evidence_independent_unavailable: u64,
+    pub evidence_flow_unavailable: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -505,6 +526,18 @@ pub struct SocketDiagnostics {
     pub snapshot_failed: u64,
     pub record_rejected: u64,
     pub receive_error: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct IndependentDiagnostics {
+    pub samples: u64,
+    pub successful_samples: u64,
+    pub failed_samples: u64,
+    pub scoped_rows: u64,
+    pub snapshot_failed: u64,
+    pub rejected_samples: u64,
+    pub last_api_error: Option<u32>,
+    pub worker_failed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -523,6 +556,7 @@ pub struct Stats {
     pub app_scope_unknown: u64,
     pub flow_diagnostics: Option<FlowDiagnostics>,
     pub socket_diagnostics: Option<SocketDiagnostics>,
+    pub independent_diagnostics: Option<IndependentDiagnostics>,
     pub protocols: ProtocolStats,
     pub stop_reason: StopReason,
     pub drain_packets: u64,
@@ -840,6 +874,25 @@ mod tests {
         let c = config(RunMode::Observe);
         assert_eq!(c.filter().unwrap(),"outbound and !loopback and !impostor and ip and tcp and ip.DstAddr == 192.0.2.1 and tcp.DstPort == 443");
     }
+    #[test]
+    fn independent_evidence_is_opt_in_and_limited_to_ipv4_tcp() {
+        let mut c = config(RunMode::Observe);
+        assert!(!c.independent_evidence);
+        c.independent_evidence = true;
+        assert!(c.validate().is_err());
+        c.applications.push(ApplicationTarget {
+            executable: r"C:\Apps\One.exe".into(),
+        });
+        c.target = "192.0.2.1".parse().unwrap();
+        c.transport = Transport::Tcp;
+        assert!(c.validate().is_ok());
+        c.target = "2001:db8::1".parse().unwrap();
+        assert!(c.validate().is_err());
+        c.target = "192.0.2.1".parse().unwrap();
+        c.transport = Transport::Udp;
+        assert!(c.validate().is_err());
+    }
+
     #[test]
     fn socket_evidence_is_opt_in_and_requires_tcp_application_scope() {
         let mut c = config(RunMode::Observe);

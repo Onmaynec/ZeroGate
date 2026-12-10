@@ -1,6 +1,8 @@
 //! FFI соответствует include/windivert.h версии 2.2.2, только x64.
 //! Буферы и структура OVERLAPPED живут до окончательного завершения операции I/O.
 use super::{verified_files, VerifiedFiles};
+mod ip_helper;
+use ip_helper::{IpHelperMonitor, IpHelperSource};
 use std::{
     ffi::{c_char, c_void, CString, OsStr},
     mem::{size_of, zeroed},
@@ -17,9 +19,9 @@ use std::{
 use zerogate_core::{pump, Config, FlowDiagnostics, RunMode, SocketDiagnostics, Stats};
 use zerogate_packet::{FlowKey, Transport as PacketTransport};
 use zerogate_platform::{
-    normalize_executable_path, BackendError, EstablishOutcome, FlowLookup, PacketBackend,
-    ParentRelation, ProcessFlowTable, ProcessIdentity, Received, SocketComparison,
-    SocketEvidenceTable, SystemEvidence,
+    compare_independent, normalize_executable_path, BackendError, EstablishOutcome,
+    EvidenceVerdict, FlowLookup, PacketBackend, ParentRelation, ProcessFlowTable, ProcessIdentity,
+    Received, SocketComparison, SocketEvidenceTable, SystemEvidence,
 };
 
 type Handle = *mut c_void;
@@ -688,6 +690,7 @@ struct FlowMonitor {
     table: Arc<Mutex<ProcessFlowTable>>,
     running: Arc<AtomicBool>,
     diagnostics: Arc<Mutex<FlowDiagnostics>>,
+    independent_source: Option<IpHelperSource>,
 }
 impl FlowMonitor {
     fn start(
@@ -696,6 +699,7 @@ impl FlowMonitor {
         shutdown: Shutdown,
         close: Close,
         socket_source: Option<SocketSource>,
+        independent_source: Option<IpHelperSource>,
     ) -> Result<Self, BackendError> {
         let table = Arc::new(Mutex::new(ProcessFlowTable::new(
             4096,
@@ -924,6 +928,7 @@ impl FlowMonitor {
             table,
             running,
             diagnostics,
+            independent_source,
         })
     }
 
@@ -934,14 +939,41 @@ impl FlowMonitor {
             self.table.lock().ok().and_then(|mut table| {
                 self.running
                     .load(Ordering::Acquire)
-                    .then(|| table.lookup_with_evidence(key, Instant::now()))
+                    .then(|| table.lookup_for_research(key, Instant::now()))
             })
         } else {
             None
         };
         let result = result.filter(|_| self.running.load(Ordering::Acquire));
+        let independent = self.independent_source.as_ref().map(|source| {
+            let observation = source.lookup(key);
+            compare_independent(
+                result
+                    .as_ref()
+                    .map(|(flow, system, candidate)| (flow, *system, candidate.as_ref())),
+                &observation,
+            )
+        });
         if let Ok(mut stats) = self.diagnostics.lock() {
-            if let Some((_, evidence)) = &result {
+            if let Some(verdict) = independent {
+                let counter = match verdict {
+                    EvidenceVerdict::Corroborated => &mut stats.evidence_corroborated,
+                    EvidenceVerdict::MixedCandidateCorroborated => {
+                        &mut stats.evidence_mixed_candidate_corroborated
+                    }
+                    EvidenceVerdict::Disagreement => &mut stats.evidence_disagreement,
+                    EvidenceVerdict::IndependentOnly => &mut stats.evidence_independent_only,
+                    EvidenceVerdict::FlowOnly => &mut stats.evidence_flow_only,
+                    EvidenceVerdict::NoEvidence => &mut stats.evidence_no_evidence,
+                    EvidenceVerdict::UnresolvedConflict => &mut stats.evidence_unresolved_conflict,
+                    EvidenceVerdict::IndependentUnavailable => {
+                        &mut stats.evidence_independent_unavailable
+                    }
+                    EvidenceVerdict::FlowUnavailable => &mut stats.evidence_flow_unavailable,
+                };
+                *counter = counter.saturating_add(1);
+            }
+            if let Some((_, evidence, _)) = &result {
                 let counter = match evidence {
                     SystemEvidence::OnlyUnresolvedPid4 => Some(&mut stats.lookup_pid4_only),
                     SystemEvidence::MixedWithVerified => {
@@ -955,18 +987,18 @@ impl FlowMonitor {
                 }
             }
             let counter = match &result {
-                Some((FlowLookup::Known(_), _)) => &mut stats.lookup_known,
-                Some((FlowLookup::Missing, _)) => &mut stats.lookup_missing,
-                Some((FlowLookup::UnknownOwner, _)) => &mut stats.lookup_unknown_owner,
-                Some((FlowLookup::Ambiguous, _)) => &mut stats.lookup_ambiguous,
-                Some((FlowLookup::Overflow, _)) => &mut stats.lookup_overflow,
-                Some((FlowLookup::InvalidEndpoint, _)) => &mut stats.lookup_invalid_endpoint,
+                Some((FlowLookup::Known(_), _, _)) => &mut stats.lookup_known,
+                Some((FlowLookup::Missing, _, _)) => &mut stats.lookup_missing,
+                Some((FlowLookup::UnknownOwner, _, _)) => &mut stats.lookup_unknown_owner,
+                Some((FlowLookup::Ambiguous, _, _)) => &mut stats.lookup_ambiguous,
+                Some((FlowLookup::Overflow, _, _)) => &mut stats.lookup_overflow,
+                Some((FlowLookup::InvalidEndpoint, _, _)) => &mut stats.lookup_invalid_endpoint,
                 None => &mut stats.lookup_unavailable,
             };
             *counter = counter.saturating_add(1);
         }
         match result {
-            Some((FlowLookup::Known(identity), _)) => Some(identity),
+            Some((FlowLookup::Known(identity), _, _)) => Some(identity),
             _ => None,
         }
     }
@@ -999,12 +1031,14 @@ struct Native {
     stopping: bool,
     flow_monitor: Option<FlowMonitor>,
     socket_monitor: Option<SocketMonitor>,
+    independent_monitor: Option<IpHelperMonitor>,
 }
 impl Drop for Native {
     fn drop(&mut self) {
         // Stop and join the FLOW worker while both WinDivert DLL references are alive.
         self.flow_monitor.take();
         self.socket_monitor.take();
+        self.independent_monitor.take();
         unsafe {
             (self.api.close)(self.handle);
         }
@@ -1018,6 +1052,11 @@ impl Native {
         let api = Api::load(&files)?;
         // Start metadata collection before the NETWORK handle so new flows are not missed
         // merely because the packet receiver opened first.
+        let independent_monitor = if config.independent_evidence {
+            Some(IpHelperMonitor::start(config.clone())?)
+        } else {
+            None
+        };
         let socket_monitor = if config.socket_evidence {
             Some(SocketMonitor::start(
                 dir,
@@ -1037,6 +1076,9 @@ impl Native {
                 api.shutdown,
                 api.close,
                 socket_monitor
+                    .as_ref()
+                    .map(|monitor| monitor.source.clone()),
+                independent_monitor
                     .as_ref()
                     .map(|monitor| monitor.source.clone()),
             )?)
@@ -1065,6 +1107,7 @@ impl Native {
             stopping: false,
             flow_monitor,
             socket_monitor,
+            independent_monitor,
         };
         let mut major = 0;
         let mut minor = 0;
@@ -1268,6 +1311,9 @@ pub fn run(config: &Config, dir: &Path) -> Result<Stats, BackendError> {
         let diagnostics = Arc::clone(&monitor.diagnostics);
         drop(monitor);
         stats.socket_diagnostics = diagnostics.lock().ok().map(|value| value.clone());
+    }
+    if let Some(monitor) = native.independent_monitor.take() {
+        stats.independent_diagnostics = Some(monitor.finish());
     }
     Ok(stats)
 }
