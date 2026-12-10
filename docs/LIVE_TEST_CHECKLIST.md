@@ -62,3 +62,7 @@ Alpha.6 scoped Observe: 200 parsed, 80 matched, 80 excluded, 40 unknown, 40 esta
 ## Повторная приёмка alpha.8
 
 Повторить alpha.7 локальный Observe/Passthrough сценарий с двумя процессами. Сравнить snapshot_path_failed с суммой пяти подкатегорий, parent relation counts с established, additional subsets с additional_endpoint. Успешный возврат всех пакетов и HTTP-ответы проверяются независимо от attribution. Ненулевые matched/excluded и проверенная принадлежность обязательны для принятия scoped Passthrough; наличие PID 4, System label или parent link само по себе недостаточно. Не публиковать локальные идентификаторы. Проверки за пределами локального IPv4/TCP стенда остаются открытыми.
+
+## Alpha.9 combined retest
+
+Manual alpha.8 retest deferred; alpha.9 contains its diagnostics. Repeat the existing alpha.7 local Observe/Passthrough two-process scenario on alpha.9, preserving both full JSON reports and verifying all HTTP responses. Check snapshot_path subcategories, PID4 and parent-relation aggregates, lookup_invalid_endpoint and old counters. Long-running flows without new observation can become unknown after the 60 s absolute group TTL by design. Do not claim successful scoped Passthrough attribution unless matched/excluded are demonstrated and all returned traffic is intact.

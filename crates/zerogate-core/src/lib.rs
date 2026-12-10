@@ -119,9 +119,6 @@ pub struct Config {
     /// Пустой список сохраняет прежний режим без app-фильтра.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applications: Vec<ApplicationTarget>,
-    /// Pre-normalized allowlist; never serialized or accepted from TOML.
-    #[serde(skip)]
-    normalized_applications: Vec<String>,
 }
 impl Config {
     pub fn new(
@@ -143,7 +140,6 @@ impl Config {
             additional_targets: Vec::new(),
             tcp_reassembly: false,
             applications: Vec::new(),
-            normalized_applications: Vec::new(),
         }
     }
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -158,13 +154,8 @@ impl Config {
             return Err("Конфигурация больше 64 КиБ".into());
         }
         let text = std::str::from_utf8(&bytes).map_err(|_| "Конфигурация должна быть UTF-8")?;
-        let mut config: Self = toml::from_str(text).map_err(|e| format!("Ошибка TOML: {e}"))?;
+        let config: Self = toml::from_str(text).map_err(|e| format!("Ошибка TOML: {e}"))?;
         config.validate()?;
-        config.normalized_applications = config
-            .applications
-            .iter()
-            .map(|app| normalize_executable_path(&app.executable))
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(config)
     }
     pub fn validate(&self) -> Result<(), String> {
@@ -177,15 +168,7 @@ impl Config {
         if self.applications.len() > 32 {
             return Err("Не более 32 приложений в allowlist".into());
         }
-        let mut app_paths = HashSet::new();
-        for app in &self.applications {
-            let normalized = normalize_executable_path(&app.executable)?;
-            if !app_paths.insert(normalized) {
-                return Err(
-                    "Повтор приложения в allowlist (пути сравниваются без учёта регистра)".into(),
-                );
-            }
-        }
+        self.compile_application_scope()?;
         let mut seen = HashSet::new();
         for target in self.targets() {
             target.validate()?;
@@ -215,22 +198,25 @@ impl Config {
     pub fn matches_flow(&self, key: FlowKey) -> bool {
         self.targets().any(|t| t.matches(key))
     }
+    fn compile_application_scope(&self) -> Result<HashSet<String>, String> {
+        if self.applications.len() > 32 {
+            return Err("Не более 32 приложений в allowlist".into());
+        }
+        let mut paths = HashSet::with_capacity(self.applications.len());
+        for app in &self.applications {
+            let normalized = normalize_executable_path(&app.executable)?;
+            if !paths.insert(normalized) {
+                return Err(
+                    "Повтор приложения в allowlist (пути сравниваются без учёта регистра)".into(),
+                );
+            }
+        }
+        Ok(paths)
+    }
+
     pub fn matches_application(&self, identity: &ProcessIdentity) -> bool {
-        if identity.pid == 0 || identity.created_at == 0 {
-            return false;
-        }
-        if self.normalized_applications.len() == self.applications.len() {
-            return self
-                .normalized_applications
-                .iter()
-                .any(|expected| expected == identity.executable.as_ref());
-        }
-        // Configs constructed programmatically (rather than Config::load) may
-        // not have the cache populated; this path is not used in the packet hot path.
-        self.applications.iter().any(|app| {
-            normalize_executable_path(&app.executable)
-                .is_ok_and(|expected| expected == identity.executable.as_ref())
-        })
+        self.compile_application_scope()
+            .is_ok_and(|scope| application_matches(&scope, identity))
     }
     /// FLOW-layer filter: ограничивает сбор process metadata портами/протоколами
     /// выбранных сетевых целей. Точный IP дополнительно проверяется в user mode.
@@ -271,6 +257,10 @@ impl Config {
             .join(" or ");
         Ok(format!("{prefix}({clauses})"))
     }
+}
+
+fn application_matches(scope: &HashSet<String>, identity: &ProcessIdentity) -> bool {
+    identity.pid != 0 && identity.created_at != 0 && scope.contains(identity.executable.as_ref())
 }
 
 #[derive(Debug)]
@@ -453,6 +443,7 @@ pub struct FlowDiagnostics {
     pub lookup_unknown_owner: u64,
     pub lookup_ambiguous: u64,
     pub lookup_overflow: u64,
+    pub lookup_invalid_endpoint: u64,
     pub lookup_unavailable: u64,
     pub table_rejected: u64,
     pub delete_miss: u64,
@@ -488,6 +479,7 @@ pub fn pump<B: PacketBackend>(
     mut stop: impl FnMut() -> bool,
 ) -> Result<Stats, BackendError> {
     config.validate().map_err(BackendError)?;
+    let application_scope = config.compile_application_scope().map_err(BackendError)?;
     let mut buffer = vec![0; MAX_PACKET_SIZE];
     let started = Instant::now();
     let duration = Duration::from_secs(config.seconds.into());
@@ -504,7 +496,7 @@ pub fn pump<B: PacketBackend>(
         )
     });
     let mut stats = Stats {
-        application_scope_enabled: !config.applications.is_empty(),
+        application_scope_enabled: !application_scope.is_empty(),
         ..Stats::default()
     };
     let mut drain_started: Option<Instant> = None;
@@ -568,9 +560,9 @@ pub fn pump<B: PacketBackend>(
                                 stats.out_of_scope = stats.out_of_scope.saturating_add(1);
                                 continue;
                             }
-                            if !config.applications.is_empty() {
+                            if !application_scope.is_empty() {
                                 match backend.process_identity(info.flow) {
-                                    Some(identity) if config.matches_application(&identity) => {
+                                    Some(identity) if application_matches(&application_scope, &identity) => {
                                         stats.app_scope_matched =
                                             stats.app_scope_matched.saturating_add(1);
                                     }
@@ -691,6 +683,35 @@ mod tests {
             executable: r"c:\PROGRAM FILES\BROWSER\browser.exe".into(),
         });
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn application_scope_never_uses_stale_or_invalid_allowlist() {
+        let mut c = Config::new(
+            "192.0.2.1".parse().unwrap(),
+            443,
+            Transport::Tcp,
+            RunMode::Observe,
+            1,
+        );
+        let first = ProcessIdentity {
+            pid: 10,
+            created_at: 100,
+            executable: r"c:\apps\first.exe".into(),
+        };
+        c.applications.push(ApplicationTarget {
+            executable: r"C:\Apps\First.exe".into(),
+        });
+        let text = toml::to_string(&c).unwrap();
+        let mut loaded: Config = toml::from_str(&text).unwrap();
+        assert!(loaded.matches_application(&first));
+        loaded.applications[0].executable = r"C:\Apps\Second.exe".into();
+        assert!(!loaded.matches_application(&first));
+        loaded.applications[0].executable = r"C:\Apps\First.exe".into();
+        loaded.applications.push(ApplicationTarget {
+            executable: "invalid.exe".into(),
+        });
+        assert!(!loaded.matches_application(&first));
     }
 
     #[test]
