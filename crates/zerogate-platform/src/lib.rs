@@ -380,25 +380,33 @@ impl ProcessFlowTable {
     ) -> (FlowLookup, SystemEvidence) {
         let result = self.lookup_inner(key, now);
         let evidence = match &result {
-            FlowLookup::UnknownOwner | FlowLookup::Ambiguous => self
-                .entries
-                .get(&key)
-                .map_or(SystemEvidence::None, |group| {
-                    let system = group.owners.values().filter(|owner| owner.unresolved_pid4).count();
-                    if system == 0 {
-                        return SystemEvidence::None;
-                    }
-                    if system == group.owners.len() {
-                        return SystemEvidence::OnlyUnresolvedPid4;
-                    }
-                    let mut other = group.owners.values().filter(|owner| !owner.unresolved_pid4);
-                    match other.next().and_then(|owner| owner.identity.as_ref()) {
-                        Some(identity) if other.all(|owner| owner.identity.as_ref() == Some(identity)) => {
-                            SystemEvidence::MixedWithVerified
+            FlowLookup::UnknownOwner | FlowLookup::Ambiguous => {
+                self.entries
+                    .get(&key)
+                    .map_or(SystemEvidence::None, |group| {
+                        let system = group
+                            .owners
+                            .values()
+                            .filter(|owner| owner.unresolved_pid4)
+                            .count();
+                        if system == 0 {
+                            return SystemEvidence::None;
                         }
-                        _ => SystemEvidence::MixedOther,
-                    }
-                }),
+                        if system == group.owners.len() {
+                            return SystemEvidence::OnlyUnresolvedPid4;
+                        }
+                        let mut other =
+                            group.owners.values().filter(|owner| !owner.unresolved_pid4);
+                        match other.next().and_then(|owner| owner.identity.as_ref()) {
+                            Some(identity)
+                                if other.all(|owner| owner.identity.as_ref() == Some(identity)) =>
+                            {
+                                SystemEvidence::MixedWithVerified
+                            }
+                            _ => SystemEvidence::MixedOther,
+                        }
+                    })
+            }
             _ => SystemEvidence::None,
         };
         (result, evidence)

@@ -615,7 +615,8 @@ impl FlowMonitor {
                                 let counter = match outcome {
                                     EstablishOutcome::Inserted => {
                                         if pid == 4 {
-                                            stats.inserted_pid4 = stats.inserted_pid4.saturating_add(1);
+                                            stats.inserted_pid4 =
+                                                stats.inserted_pid4.saturating_add(1);
                                             if failed {
                                                 stats.inserted_pid4_failed =
                                                     stats.inserted_pid4_failed.saturating_add(1);
@@ -707,7 +708,9 @@ impl FlowMonitor {
             if let Some((_, evidence)) = &result {
                 let counter = match evidence {
                     SystemEvidence::OnlyUnresolvedPid4 => Some(&mut stats.lookup_pid4_only),
-                    SystemEvidence::MixedWithVerified => Some(&mut stats.lookup_pid4_mixed_verified),
+                    SystemEvidence::MixedWithVerified => {
+                        Some(&mut stats.lookup_pid4_mixed_verified)
+                    }
                     SystemEvidence::MixedOther => Some(&mut stats.lookup_pid4_mixed_other),
                     SystemEvidence::None => None,
                 };
