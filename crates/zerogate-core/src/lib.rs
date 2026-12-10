@@ -185,7 +185,9 @@ impl Config {
         }
         if self.independent_evidence
             && (self.applications.is_empty()
-                || self.targets().any(|t| !t.target.is_ipv4() || t.transport != Transport::Tcp))
+                || self
+                    .targets()
+                    .any(|t| !t.target.is_ipv4() || t.transport != Transport::Tcp))
         {
             return Err("independent_evidence requires app scope and only IPv4 TCP targets".into());
         }
@@ -877,7 +879,9 @@ mod tests {
         assert!(!c.independent_evidence);
         c.independent_evidence = true;
         assert!(c.validate().is_err());
-        c.applications.push(ApplicationTarget { executable: r"C:\Apps\One.exe".into() });
+        c.applications.push(ApplicationTarget {
+            executable: r"C:\Apps\One.exe".into(),
+        });
         c.target = "192.0.2.1".parse().unwrap();
         c.transport = Transport::Tcp;
         assert!(c.validate().is_ok());

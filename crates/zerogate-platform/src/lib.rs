@@ -10,7 +10,9 @@ use std::{
 use zerogate_packet::FlowKey;
 
 mod independent_evidence;
-pub use independent_evidence::{compare_independent, EvidenceVerdict, IndependentObservation, IndependentSnapshot};
+pub use independent_evidence::{
+    compare_independent, EvidenceVerdict, IndependentObservation, IndependentSnapshot,
+};
 mod socket_evidence;
 pub use socket_evidence::{SocketComparison, SocketEvidenceTable};
 
@@ -426,9 +428,15 @@ impl ProcessFlowTable {
         let (lookup, evidence) = self.lookup_with_evidence(key, now);
         let candidate = if evidence == SystemEvidence::MixedWithVerified {
             self.entries.get(&key).and_then(|group| {
-                group.owners.values().find_map(|owner| {
-                    (!owner.unresolved_pid4).then_some(owner.identity.as_ref()).flatten()
-                }).cloned()
+                group
+                    .owners
+                    .values()
+                    .find_map(|owner| {
+                        (!owner.unresolved_pid4)
+                            .then_some(owner.identity.as_ref())
+                            .flatten()
+                    })
+                    .cloned()
             })
         } else {
             None

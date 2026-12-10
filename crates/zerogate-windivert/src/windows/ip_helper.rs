@@ -1,5 +1,5 @@
 //! Independent, opt-in IPv4 TCP connection table sampler. No packet I/O.
-use super::{EventClock, QueryPerformanceCounter, snapshot_process};
+use super::{snapshot_process, EventClock, QueryPerformanceCounter};
 use std::{
     net::{IpAddr, Ipv4Addr},
     ptr::null_mut,
@@ -22,7 +22,14 @@ const MAX_AGE: Duration = Duration::from_millis(250);
 
 #[link(name = "iphlpapi")]
 extern "system" {
-    fn GetExtendedTcpTable(table: *mut std::ffi::c_void, size: *mut u32, order: i32, family: u32, class: i32, reserved: u32) -> u32;
+    fn GetExtendedTcpTable(
+        table: *mut std::ffi::c_void,
+        size: *mut u32,
+        order: i32,
+        family: u32,
+        class: i32,
+        reserved: u32,
+    ) -> u32;
 }
 
 #[derive(Debug)]
@@ -33,7 +40,16 @@ enum SampleError {
 
 fn read_table() -> Result<Vec<u32>, SampleError> {
     let mut bytes = 0u32;
-    let result = unsafe { GetExtendedTcpTable(null_mut(), &mut bytes, 0, AF_INET, TABLE_OWNER_PID_CONNECTIONS, 0) };
+    let result = unsafe {
+        GetExtendedTcpTable(
+            null_mut(),
+            &mut bytes,
+            0,
+            AF_INET,
+            TABLE_OWNER_PID_CONNECTIONS,
+            0,
+        )
+    };
     if result != ERROR_INSUFFICIENT_BUFFER {
         return Err(SampleError::Api(result));
     }
@@ -45,7 +61,16 @@ fn read_table() -> Result<Vec<u32>, SampleError> {
         // DWORD-aligned buffer. Never trust the returned row count/size.
         let mut words = vec![0u32; size.div_ceil(4)];
         let mut written = (words.len() * 4) as u32;
-        let result = unsafe { GetExtendedTcpTable(words.as_mut_ptr().cast(), &mut written, 0, AF_INET, TABLE_OWNER_PID_CONNECTIONS, 0) };
+        let result = unsafe {
+            GetExtendedTcpTable(
+                words.as_mut_ptr().cast(),
+                &mut written,
+                0,
+                AF_INET,
+                TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            )
+        };
         if result == ERROR_INSUFFICIENT_BUFFER {
             bytes = written;
             continue;
@@ -80,19 +105,29 @@ fn decode_row(row: &[u32]) -> Option<(FlowKey, u32)> {
     let destination = Ipv4Addr::from(row[3].to_ne_bytes());
     let source_port = u16::from_be(row[2] as u16);
     let destination_port = u16::from_be(row[4] as u16);
-    if source.is_unspecified() || destination.is_unspecified() || source_port == 0 || destination_port == 0 {
+    if source.is_unspecified()
+        || destination.is_unspecified()
+        || source_port == 0
+        || destination_port == 0
+    {
         return None;
     }
-    Some((FlowKey {
-        source: IpAddr::V4(source),
-        destination: IpAddr::V4(destination),
-        source_port,
-        destination_port,
-        transport: Transport::Tcp,
-    }, row[5]))
+    Some((
+        FlowKey {
+            source: IpAddr::V4(source),
+            destination: IpAddr::V4(destination),
+            source_port,
+            destination_port,
+            transport: Transport::Tcp,
+        },
+        row[5],
+    ))
 }
 
-fn collect(config: &Config, stats: &mut IndependentDiagnostics) -> Result<IndependentSnapshot, SampleError> {
+fn collect(
+    config: &Config,
+    stats: &mut IndependentDiagnostics,
+) -> Result<IndependentSnapshot, SampleError> {
     let started = Instant::now();
     let mut stamp = 0i64;
     let clock = EventClock::capture().ok();
@@ -101,7 +136,9 @@ fn collect(config: &Config, stats: &mut IndependentDiagnostics) -> Result<Indepe
     let mut sample = IndependentSnapshot::new(started, MAX_OWNERS);
     let mut scoped = 0usize;
     for row in rows(&words)? {
-        let Some((key, pid)) = decode_row(row) else { continue; };
+        let Some((key, pid)) = decode_row(row) else {
+            continue;
+        };
         if !config.matches_flow(key) {
             continue;
         }
@@ -111,7 +148,8 @@ fn collect(config: &Config, stats: &mut IndependentDiagnostics) -> Result<Indepe
             return Err(SampleError::Bounds);
         }
         // Creation timestamp must not be later than start of the table read.
-        let identity = clock.filter(|_| stamp_ok)
+        let identity = clock
+            .filter(|_| stamp_ok)
             .and_then(|clock| snapshot_process(pid, stamp, clock).ok());
         if identity.is_none() {
             stats.snapshot_failed = stats.snapshot_failed.saturating_add(1);
@@ -129,9 +167,15 @@ pub(super) struct IpHelperSource(Arc<Mutex<Option<IndependentSnapshot>>>);
 impl IpHelperSource {
     pub(super) fn lookup(&self, key: FlowKey) -> IndependentObservation {
         // Never wait on an independent collector from the packet processing path.
-        self.0.try_lock().ok().and_then(|sample| {
-            sample.as_ref().map(|sample| sample.lookup(key, Instant::now(), MAX_AGE))
-        }).unwrap_or(IndependentObservation::Unavailable)
+        self.0
+            .try_lock()
+            .ok()
+            .and_then(|sample| {
+                sample
+                    .as_ref()
+                    .map(|sample| sample.lookup(key, Instant::now(), MAX_AGE))
+            })
+            .unwrap_or(IndependentObservation::Unavailable)
     }
 }
 
@@ -146,45 +190,63 @@ impl IpHelperMonitor {
         let source = IpHelperSource(Arc::new(Mutex::new(None)));
         let worker_source = source.clone();
         let (stop, rx) = mpsc::channel();
-        let join = thread::Builder::new().name("zerogate-independent-ip-helper".into()).spawn(move || {
-            let mut stats = IndependentDiagnostics::default();
-            loop {
-                stats.samples = stats.samples.saturating_add(1);
-                let sample = match collect(&config, &mut stats) {
-                    Ok(sample) => {
-                        stats.successful_samples = stats.successful_samples.saturating_add(1);
-                        Some(sample)
-                    }
-                    Err(error) => {
-                        stats.failed_samples = stats.failed_samples.saturating_add(1);
-                        match error {
-                            SampleError::Api(code) => stats.last_api_error = Some(code),
-                            SampleError::Bounds => stats.rejected_samples = stats.rejected_samples.saturating_add(1),
+        let join = thread::Builder::new()
+            .name("zerogate-independent-ip-helper".into())
+            .spawn(move || {
+                let mut stats = IndependentDiagnostics::default();
+                loop {
+                    stats.samples = stats.samples.saturating_add(1);
+                    let sample = match collect(&config, &mut stats) {
+                        Ok(sample) => {
+                            stats.successful_samples = stats.successful_samples.saturating_add(1);
+                            Some(sample)
                         }
-                        None
+                        Err(error) => {
+                            stats.failed_samples = stats.failed_samples.saturating_add(1);
+                            match error {
+                                SampleError::Api(code) => stats.last_api_error = Some(code),
+                                SampleError::Bounds => {
+                                    stats.rejected_samples =
+                                        stats.rejected_samples.saturating_add(1)
+                                }
+                            }
+                            None
+                        }
+                    };
+                    let Ok(mut slot) = worker_source.0.lock() else {
+                        break;
+                    };
+                    *slot = sample;
+                    drop(slot);
+                    if !matches!(
+                        rx.recv_timeout(SAMPLE_PERIOD),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
                     }
-                };
-                let Ok(mut slot) = worker_source.0.lock() else { break; };
-                *slot = sample;
-                drop(slot);
-                if !matches!(rx.recv_timeout(SAMPLE_PERIOD), Err(mpsc::RecvTimeoutError::Timeout)) {
-                    break;
                 }
-            }
-            if let Ok(mut slot) = worker_source.0.lock() {
-                *slot = None;
-            }
-            stats
-        }).map_err(|e| BackendError(format!("Cannot start IP Helper sampler: {e}")))?;
-        Ok(Self { source, stop, join: Some(join) })
+                if let Ok(mut slot) = worker_source.0.lock() {
+                    *slot = None;
+                }
+                stats
+            })
+            .map_err(|e| BackendError(format!("Cannot start IP Helper sampler: {e}")))?;
+        Ok(Self {
+            source,
+            stop,
+            join: Some(join),
+        })
     }
 
     pub(super) fn finish(mut self) -> IndependentDiagnostics {
         let _ = self.stop.send(());
-        self.join.take().and_then(|join| join.join().ok()).unwrap_or(IndependentDiagnostics {
-            failed_samples: 1,
-            ..IndependentDiagnostics::default()
-        })
+        self.join
+            .take()
+            .and_then(|join| join.join().ok())
+            .unwrap_or(IndependentDiagnostics {
+                failed_samples: 1,
+                ..IndependentDiagnostics::default()
+            })
     }
 }
 
@@ -203,7 +265,14 @@ mod tests {
 
     #[test]
     fn fixed_owner_row_decodes_network_order() {
-        let row = [5, u32::from_ne_bytes([192, 0, 2, 1]), u32::from(51000u16.to_be()), u32::from_ne_bytes([198, 51, 100, 2]), u32::from(443u16.to_be()), 42];
+        let row = [
+            5,
+            u32::from_ne_bytes([192, 0, 2, 1]),
+            u32::from(51000u16.to_be()),
+            u32::from_ne_bytes([198, 51, 100, 2]),
+            u32::from(443u16.to_be()),
+            42,
+        ];
         let (key, pid) = decode_row(&row).unwrap();
         assert_eq!(key.source, "192.0.2.1".parse::<IpAddr>().unwrap());
         assert_eq!(key.destination, "198.51.100.2".parse::<IpAddr>().unwrap());

@@ -1,7 +1,10 @@
 //! Diagnostic comparison of independent connection-owner observations.
 //! This module deliberately has no API that authorizes packet processing.
 use crate::{FlowLookup, ProcessIdentity, SystemEvidence};
-use std::{collections::HashMap, time::{Duration, Instant}};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use zerogate_packet::FlowKey;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +48,11 @@ pub fn compare_independent(
     }
     match (flow, independent) {
         (FlowLookup::Known(a), IndependentObservation::Known(b)) => {
-            if a == b { Corroborated } else { Disagreement }
+            if a == b {
+                Corroborated
+            } else {
+                Disagreement
+            }
         }
         (FlowLookup::Known(_), _) => FlowOnly,
         (FlowLookup::Ambiguous, IndependentObservation::Known(b))
@@ -59,8 +66,13 @@ pub fn compare_independent(
         }
         (FlowLookup::Ambiguous, _) => UnresolvedConflict,
         (FlowLookup::UnknownOwner, IndependentObservation::Known(_))
-            if system == SystemEvidence::OnlyUnresolvedPid4 => UnresolvedConflict,
-        (FlowLookup::Missing | FlowLookup::UnknownOwner, IndependentObservation::Known(_)) => IndependentOnly,
+            if system == SystemEvidence::OnlyUnresolvedPid4 =>
+        {
+            UnresolvedConflict
+        }
+        (FlowLookup::Missing | FlowLookup::UnknownOwner, IndependentObservation::Known(_)) => {
+            IndependentOnly
+        }
         _ => NoEvidence,
     }
 }
@@ -86,9 +98,13 @@ impl IndependentSnapshot {
     }
 
     pub fn insert(&mut self, key: FlowKey, identity: Option<ProcessIdentity>) -> bool {
-        let observation = identity.map_or(IndependentObservation::Unverified, IndependentObservation::Known);
+        let observation = identity.map_or(
+            IndependentObservation::Unverified,
+            IndependentObservation::Known,
+        );
         if let Some(existing) = self.rows.get_mut(&key) {
-            if *existing != observation || matches!(observation, IndependentObservation::Unverified) {
+            if *existing != observation || matches!(observation, IndependentObservation::Unverified)
+            {
                 *existing = IndependentObservation::Conflict;
             }
             return true;
@@ -105,7 +121,10 @@ impl IndependentSnapshot {
         if !self.complete || now.saturating_duration_since(self.observed_at) >= max_age {
             return IndependentObservation::Unavailable;
         }
-        self.rows.get(&key).cloned().unwrap_or(IndependentObservation::Missing)
+        self.rows
+            .get(&key)
+            .cloned()
+            .unwrap_or(IndependentObservation::Missing)
     }
 }
 
@@ -125,7 +144,11 @@ mod tests {
     }
 
     fn identity(pid: u32, created_at: u64) -> ProcessIdentity {
-        ProcessIdentity { pid, created_at, executable: r"c:\apps\test.exe".into() }
+        ProcessIdentity {
+            pid,
+            created_at,
+            executable: r"c:\apps\test.exe".into(),
+        }
     }
 
     #[test]
@@ -134,9 +157,21 @@ mod tests {
         let b = identity(10, 200);
         let flow = FlowLookup::Ambiguous;
         let evidence = Some((&flow, SystemEvidence::MixedWithVerified, Some(&a)));
-        assert_eq!(compare_independent(evidence, &IndependentObservation::Known(a.clone())), EvidenceVerdict::MixedCandidateCorroborated);
-        assert_eq!(compare_independent(evidence, &IndependentObservation::Known(b)), EvidenceVerdict::Disagreement);
-        assert_eq!(compare_independent(Some((&flow, SystemEvidence::MixedOther, None)), &IndependentObservation::Known(a)), EvidenceVerdict::UnresolvedConflict);
+        assert_eq!(
+            compare_independent(evidence, &IndependentObservation::Known(a.clone())),
+            EvidenceVerdict::MixedCandidateCorroborated
+        );
+        assert_eq!(
+            compare_independent(evidence, &IndependentObservation::Known(b)),
+            EvidenceVerdict::Disagreement
+        );
+        assert_eq!(
+            compare_independent(
+                Some((&flow, SystemEvidence::MixedOther, None)),
+                &IndependentObservation::Known(a)
+            ),
+            EvidenceVerdict::UnresolvedConflict
+        );
         assert_eq!(flow, FlowLookup::Ambiguous);
     }
 
@@ -147,13 +182,28 @@ mod tests {
         let mut sample = IndependentSnapshot::new(now, 1);
         let a = identity(10, 100);
         assert!(sample.insert(key(), Some(a.clone())));
-        assert_eq!(sample.lookup(key(), now, ttl), IndependentObservation::Known(a));
+        assert_eq!(
+            sample.lookup(key(), now, ttl),
+            IndependentObservation::Known(a)
+        );
         assert!(sample.insert(key(), Some(identity(10, 200))));
-        assert_eq!(sample.lookup(key(), now, ttl), IndependentObservation::Conflict);
-        assert_eq!(sample.lookup(key(), now + ttl, ttl), IndependentObservation::Unavailable);
-        let other = FlowKey { source_port: 51001, ..key() };
+        assert_eq!(
+            sample.lookup(key(), now, ttl),
+            IndependentObservation::Conflict
+        );
+        assert_eq!(
+            sample.lookup(key(), now + ttl, ttl),
+            IndependentObservation::Unavailable
+        );
+        let other = FlowKey {
+            source_port: 51001,
+            ..key()
+        };
         assert!(!sample.insert(other, None));
-        assert_eq!(sample.lookup(key(), now, ttl), IndependentObservation::Unavailable);
+        assert_eq!(
+            sample.lookup(key(), now, ttl),
+            IndependentObservation::Unavailable
+        );
     }
 
     #[test]
@@ -161,10 +211,31 @@ mod tests {
         let a = identity(10, 100);
         let known = FlowLookup::Known(a.clone());
         let evidence = Some((&known, SystemEvidence::None, None));
-        assert_eq!(compare_independent(evidence, &IndependentObservation::Known(a.clone())), EvidenceVerdict::Corroborated);
-        assert_eq!(compare_independent(evidence, &IndependentObservation::Unavailable), EvidenceVerdict::IndependentUnavailable);
-        assert_eq!(compare_independent(None, &IndependentObservation::Known(a.clone())), EvidenceVerdict::FlowUnavailable);
-        assert_eq!(compare_independent(Some((&FlowLookup::Missing, SystemEvidence::None, None)), &IndependentObservation::Known(a.clone())), EvidenceVerdict::IndependentOnly);
-        assert_eq!(compare_independent(Some((&FlowLookup::InvalidEndpoint, SystemEvidence::None, None)), &IndependentObservation::Known(a)), EvidenceVerdict::UnresolvedConflict);
+        assert_eq!(
+            compare_independent(evidence, &IndependentObservation::Known(a.clone())),
+            EvidenceVerdict::Corroborated
+        );
+        assert_eq!(
+            compare_independent(evidence, &IndependentObservation::Unavailable),
+            EvidenceVerdict::IndependentUnavailable
+        );
+        assert_eq!(
+            compare_independent(None, &IndependentObservation::Known(a.clone())),
+            EvidenceVerdict::FlowUnavailable
+        );
+        assert_eq!(
+            compare_independent(
+                Some((&FlowLookup::Missing, SystemEvidence::None, None)),
+                &IndependentObservation::Known(a.clone())
+            ),
+            EvidenceVerdict::IndependentOnly
+        );
+        assert_eq!(
+            compare_independent(
+                Some((&FlowLookup::InvalidEndpoint, SystemEvidence::None, None)),
+                &IndependentObservation::Known(a)
+            ),
+            EvidenceVerdict::UnresolvedConflict
+        );
     }
 }

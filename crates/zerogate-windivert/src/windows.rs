@@ -19,9 +19,9 @@ use std::{
 use zerogate_core::{pump, Config, FlowDiagnostics, RunMode, SocketDiagnostics, Stats};
 use zerogate_packet::{FlowKey, Transport as PacketTransport};
 use zerogate_platform::{
-    compare_independent, normalize_executable_path, BackendError, EstablishOutcome, EvidenceVerdict, FlowLookup, PacketBackend,
-    ParentRelation, ProcessFlowTable, ProcessIdentity, Received, SocketComparison,
-    SocketEvidenceTable, SystemEvidence,
+    compare_independent, normalize_executable_path, BackendError, EstablishOutcome,
+    EvidenceVerdict, FlowLookup, PacketBackend, ParentRelation, ProcessFlowTable, ProcessIdentity,
+    Received, SocketComparison, SocketEvidenceTable, SystemEvidence,
 };
 
 type Handle = *mut c_void;
@@ -947,19 +947,28 @@ impl FlowMonitor {
         let result = result.filter(|_| self.running.load(Ordering::Acquire));
         let independent = self.independent_source.as_ref().map(|source| {
             let observation = source.lookup(key);
-            compare_independent(result.as_ref().map(|(flow, system, candidate)| (flow, *system, candidate.as_ref())), &observation)
+            compare_independent(
+                result
+                    .as_ref()
+                    .map(|(flow, system, candidate)| (flow, *system, candidate.as_ref())),
+                &observation,
+            )
         });
         if let Ok(mut stats) = self.diagnostics.lock() {
             if let Some(verdict) = independent {
                 let counter = match verdict {
                     EvidenceVerdict::Corroborated => &mut stats.evidence_corroborated,
-                    EvidenceVerdict::MixedCandidateCorroborated => &mut stats.evidence_mixed_candidate_corroborated,
+                    EvidenceVerdict::MixedCandidateCorroborated => {
+                        &mut stats.evidence_mixed_candidate_corroborated
+                    }
                     EvidenceVerdict::Disagreement => &mut stats.evidence_disagreement,
                     EvidenceVerdict::IndependentOnly => &mut stats.evidence_independent_only,
                     EvidenceVerdict::FlowOnly => &mut stats.evidence_flow_only,
                     EvidenceVerdict::NoEvidence => &mut stats.evidence_no_evidence,
                     EvidenceVerdict::UnresolvedConflict => &mut stats.evidence_unresolved_conflict,
-                    EvidenceVerdict::IndependentUnavailable => &mut stats.evidence_independent_unavailable,
+                    EvidenceVerdict::IndependentUnavailable => {
+                        &mut stats.evidence_independent_unavailable
+                    }
                     EvidenceVerdict::FlowUnavailable => &mut stats.evidence_flow_unavailable,
                 };
                 *counter = counter.saturating_add(1);
@@ -1069,7 +1078,9 @@ impl Native {
                 socket_monitor
                     .as_ref()
                     .map(|monitor| monitor.source.clone()),
-                independent_monitor.as_ref().map(|monitor| monitor.source.clone()),
+                independent_monitor
+                    .as_ref()
+                    .map(|monitor| monitor.source.clone()),
             )?)
         };
         let event = unsafe { CreateEventW(null(), 1, 0, null()) };
