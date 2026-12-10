@@ -515,6 +515,11 @@ pub struct FlowDiagnostics {
     pub evidence_unresolved_conflict: u64,
     pub evidence_independent_unavailable: u64,
     pub evidence_flow_unavailable: u64,
+    pub independent_known: u64,
+    pub independent_missing: u64,
+    pub independent_unverified: u64,
+    pub independent_conflict: u64,
+    pub independent_unavailable: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -538,6 +543,12 @@ pub struct IndependentDiagnostics {
     pub rejected_samples: u64,
     pub last_api_error: Option<u32>,
     pub worker_failed: bool,
+    pub nonempty_samples: u64,
+    pub empty_samples: u64,
+    pub expired_samples: u64,
+    pub collection_total_us: u64,
+    pub collection_max_us: u64,
+    pub sampler_elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

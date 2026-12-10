@@ -194,12 +194,24 @@ impl IpHelperMonitor {
             .name("zerogate-independent-ip-helper".into())
             .spawn(move || {
                 let mut stats = IndependentDiagnostics::default();
+                let worker_started = Instant::now();
                 loop {
+                    let collection_started = Instant::now();
                     stats.samples = stats.samples.saturating_add(1);
                     let sample = match collect(&config, &mut stats) {
                         Ok(sample) => {
                             stats.successful_samples = stats.successful_samples.saturating_add(1);
-                            Some(sample)
+                            if sample.is_empty() {
+                                stats.empty_samples = stats.empty_samples.saturating_add(1);
+                            } else {
+                                stats.nonempty_samples = stats.nonempty_samples.saturating_add(1);
+                            }
+                            if sample.is_fresh(Instant::now(), MAX_AGE) {
+                                Some(sample)
+                            } else {
+                                stats.expired_samples = stats.expired_samples.saturating_add(1);
+                                None
+                            }
                         }
                         Err(error) => {
                             stats.failed_samples = stats.failed_samples.saturating_add(1);
@@ -213,7 +225,11 @@ impl IpHelperMonitor {
                             None
                         }
                     };
+                    let elapsed = collection_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    stats.collection_total_us = stats.collection_total_us.saturating_add(elapsed);
+                    stats.collection_max_us = stats.collection_max_us.max(elapsed);
                     let Ok(mut slot) = worker_source.0.lock() else {
+                        stats.worker_failed = true;
                         break;
                     };
                     *slot = sample;
@@ -228,6 +244,7 @@ impl IpHelperMonitor {
                 if let Ok(mut slot) = worker_source.0.lock() {
                     *slot = None;
                 }
+                stats.sampler_elapsed_ms = worker_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 stats
             })
             .map_err(|e| BackendError(format!("Cannot start IP Helper sampler: {e}")))?;

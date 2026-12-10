@@ -20,7 +20,7 @@ use zerogate_core::{pump, Config, FlowDiagnostics, RunMode, SocketDiagnostics, S
 use zerogate_packet::{FlowKey, Transport as PacketTransport};
 use zerogate_platform::{
     compare_independent, normalize_executable_path, BackendError, EstablishOutcome,
-    EvidenceVerdict, FlowLookup, PacketBackend, ParentRelation, ProcessFlowTable, ProcessIdentity,
+    EvidenceVerdict, FlowLookup, IndependentObservation, PacketBackend, ParentRelation, ProcessFlowTable, ProcessIdentity,
     Received, SocketComparison, SocketEvidenceTable, SystemEvidence,
 };
 
@@ -947,15 +947,24 @@ impl FlowMonitor {
         let result = result.filter(|_| self.running.load(Ordering::Acquire));
         let independent = self.independent_source.as_ref().map(|source| {
             let observation = source.lookup(key);
-            compare_independent(
+            let verdict = compare_independent(
                 result
                     .as_ref()
                     .map(|(flow, system, candidate)| (flow, *system, candidate.as_ref())),
                 &observation,
-            )
+            );
+            (observation, verdict)
         });
         if let Ok(mut stats) = self.diagnostics.lock() {
-            if let Some(verdict) = independent {
+            if let Some((observation, verdict)) = independent {
+                let coverage = match observation {
+                    IndependentObservation::Known(_) => &mut stats.independent_known,
+                    IndependentObservation::Missing => &mut stats.independent_missing,
+                    IndependentObservation::Unverified => &mut stats.independent_unverified,
+                    IndependentObservation::Conflict => &mut stats.independent_conflict,
+                    IndependentObservation::Unavailable => &mut stats.independent_unavailable,
+                };
+                *coverage = coverage.saturating_add(1);
                 let counter = match verdict {
                     EvidenceVerdict::Corroborated => &mut stats.evidence_corroborated,
                     EvidenceVerdict::MixedCandidateCorroborated => {

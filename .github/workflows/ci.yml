@@ -25,13 +25,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --locked --target x86_64-pc-windows-msvc
-      - name: Parse ETW lab script without starting trace
+      - name: Parse research scripts without starting trace
         shell: powershell
         run: |
           $tokens = $null
           $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./scripts/research-etw.ps1).Path, [ref]$tokens, [ref]$errors)
-          if ($errors.Count -ne 0) { $errors | Out-Host; exit 1 }
+          foreach ($script in @('./scripts/research-etw.ps1','./scripts/research-hold-client.ps1')) {
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -ne 0) { $errors | Out-Host; exit 1 }
+          }
+      - name: Check local fixture Python syntax
+        run: python -m py_compile scripts/research-hold-server.py
       - name: Windows PowerShell 5.1 default destination (no driver start)
         shell: powershell
         run: |
@@ -52,7 +56,7 @@ jobs:
           $Version = ((& ./target/x86_64-pc-windows-msvc/release/zerogate.exe --version) -replace '^ZeroGate ', '').Trim()
           New-Item -ItemType Directory -Path dist/ZeroGate/scripts,dist/ZeroGate/profiles -Force | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/zerogate.exe,README.md,LICENSE,THIRD_PARTY_NOTICES.md,CHANGELOG.md -Destination dist/ZeroGate
-          Copy-Item scripts/prepare-driver.ps1,scripts/research-etw.ps1 -Destination dist/ZeroGate/scripts
+          Copy-Item scripts/prepare-driver.ps1,scripts/research-etw.ps1,scripts/research-hold-server.py,scripts/research-hold-client.ps1 -Destination dist/ZeroGate/scripts
           Copy-Item profiles/* -Recurse -Destination dist/ZeroGate/profiles
           Copy-Item docs -Recurse -Destination dist/ZeroGate
           & ./dist/ZeroGate/zerogate.exe strategy validate --strategy dist/ZeroGate/profiles/strategies/baseline.direct.toml --json

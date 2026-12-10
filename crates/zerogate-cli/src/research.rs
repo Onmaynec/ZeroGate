@@ -107,11 +107,23 @@ fn validate(run: &Run, mode: &str) -> Result<Value, String> {
         ],
     )?;
     let samples = number(independent, "samples")?;
+    let coverage_total = sum(flow, &["independent_known", "independent_missing", "independent_unverified", "independent_conflict", "independent_unavailable"])?;
+    let known = number(flow, "independent_known")?;
+    let successful = number(independent, "successful_samples")?;
+    let nonempty = number(independent, "nonempty_samples")?;
+    let expired = number(independent, "expired_samples")?;
+    let collection_total = number(independent, "collection_total_us")?;
+    let collection_max = number(independent, "collection_max_us")?;
     if packets == 0
         || sum(stats, &["parsed", "unparsed"])? != packets
         || compared == 0
         || compared.checked_add(number(stats, "out_of_scope")?) != Some(parsed)
         || verdict_total != compared
+        || coverage_total != compared
+        || sum(independent, &["empty_samples", "nonempty_samples"])? != successful
+        || expired > successful
+        || collection_max > collection_total
+        || independent["worker_failed"] != false
         || sum(independent, &["successful_samples", "failed_samples"])? != samples
         || (mode == "observe" && forwarded != 0)
         || (mode == "passthrough" && forwarded > packets)
@@ -133,7 +145,18 @@ fn validate(run: &Run, mode: &str) -> Result<Value, String> {
         "independent_unavailable":number(flow,"evidence_independent_unavailable")?,
         "sample_count":samples,
         "successful_samples":number(independent,"successful_samples")?,
-        "scoped_rows":number(independent,"scoped_rows")?
+        "scoped_rows":number(independent,"scoped_rows")?,
+        "independent_known_fraction":known as f64 / compared as f64,
+        "independent_known":known,
+        "independent_missing":number(flow,"independent_missing")?,
+        "independent_unverified":number(flow,"independent_unverified")?,
+        "independent_conflict":number(flow,"independent_conflict")?,
+        "independent_unavailable_lookups":number(flow,"independent_unavailable")?,
+        "nonempty_samples":nonempty,
+        "expired_samples":expired,
+        "collection_mean_us":if samples>0 {Some(collection_total as f64 / samples as f64)} else {None},
+        "collection_max_us":collection_max,
+        "sampler_elapsed_ms":number(independent,"sampler_elapsed_ms")?
     }))
 }
 
@@ -168,8 +191,9 @@ mod tests {
                 "stop_reason":"duration_elapsed","flow_diagnostics":{"established":2,"established_pid4":1,
                     "evidence_corroborated":0,"evidence_mixed_candidate_corroborated":2,"evidence_disagreement":0,
                     "evidence_independent_only":0,"evidence_flow_only":0,"evidence_no_evidence":0,
-                    "evidence_unresolved_conflict":2,"evidence_independent_unavailable":0,"evidence_flow_unavailable":0},
-                "independent_diagnostics":{"samples":10,"successful_samples":9,"failed_samples":1,"scoped_rows":2}}
+                    "evidence_unresolved_conflict":2,"evidence_independent_unavailable":0,"evidence_flow_unavailable":0,
+                    "independent_known":2,"independent_missing":2,"independent_unverified":0,"independent_conflict":0,"independent_unavailable":0},
+                "independent_diagnostics":{"samples":10,"successful_samples":9,"failed_samples":1,"scoped_rows":2,"nonempty_samples":2,"empty_samples":7,"expired_samples":0,"collection_total_us":2000,"collection_max_us":500,"sampler_elapsed_ms":1000,"worker_failed":false}}
         })).unwrap()
     }
     #[test]
@@ -178,6 +202,7 @@ mod tests {
         assert_eq!(report["passthrough"]["forwarding_count_complete"], true);
         assert_eq!(report["attribution_accepted"], false);
         assert_eq!(report["causal_claim"], false);
+        assert_eq!(report["passthrough"]["independent_known_fraction"], 0.5);
     }
     #[test]
     fn refuses_mismatched_or_inconsistent_report() {
