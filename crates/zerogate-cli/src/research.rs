@@ -26,11 +26,17 @@ struct Run {
 
 fn read(path: &Path) -> Result<Run, String> {
     let file = File::open(path).map_err(|_| "Cannot open run report".to_owned())?;
-    if !file.metadata().map_err(|_| "Cannot inspect run report".to_owned())?.is_file() {
+    if !file
+        .metadata()
+        .map_err(|_| "Cannot inspect run report".to_owned())?
+        .is_file()
+    {
         return Err("Report must be a regular file".into());
     }
     let mut data = Vec::new();
-    file.take(65_537).read_to_end(&mut data).map_err(|_| "Cannot read run report".to_owned())?;
+    file.take(65_537)
+        .read_to_end(&mut data)
+        .map_err(|_| "Cannot read run report".to_owned())?;
     if data.len() > 65_536 {
         return Err("Report exceeds 64 KiB".into());
     }
@@ -38,17 +44,24 @@ fn read(path: &Path) -> Result<Run, String> {
 }
 
 fn number(value: &Value, key: &str) -> Result<u64, String> {
-    value.get(key).and_then(Value::as_u64).ok_or_else(|| format!("Missing or invalid counter: {key}"))
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("Missing or invalid counter: {key}"))
 }
 
 fn sum(value: &Value, keys: &[&str]) -> Result<u64, String> {
     keys.iter().try_fold(0u64, |total, key| {
-        total.checked_add(number(value, key)?).ok_or_else(|| "Counter overflow".to_owned())
+        total
+            .checked_add(number(value, key)?)
+            .ok_or_else(|| "Counter overflow".to_owned())
     })
 }
 
 fn validate(run: &Run, mode: &str) -> Result<Value, String> {
-    if run.schema_version != 1 || run.mode != mode || run.status != "stopped"
+    if run.schema_version != 1
+        || run.mode != mode
+        || run.status != "stopped"
         || run.version != env!("CARGO_PKG_VERSION")
         || !run.research_profile.independent_evidence
         || run.research_profile.application_count == 0
@@ -57,7 +70,10 @@ fn validate(run: &Run, mode: &str) -> Result<Value, String> {
         || run.research_profile.application_count > 32
         || run.stats["application_scope_enabled"] != true
     {
-        return Err("Expected stopped app-scoped independent-evidence report from this version and mode".into());
+        return Err(
+            "Expected stopped app-scoped independent-evidence report from this version and mode"
+                .into(),
+        );
     }
     let stats = &run.stats;
     let packets = number(stats, "packets")?;
@@ -66,19 +82,37 @@ fn validate(run: &Run, mode: &str) -> Result<Value, String> {
     let unknown = number(stats, "app_scope_unknown")?;
     let matched = number(stats, "app_scope_matched")?;
     let excluded = number(stats, "app_scope_excluded")?;
-    let compared = sum(stats, &["app_scope_unknown","app_scope_matched","app_scope_excluded"])?;
+    let compared = sum(
+        stats,
+        &[
+            "app_scope_unknown",
+            "app_scope_matched",
+            "app_scope_excluded",
+        ],
+    )?;
     let flow = &stats["flow_diagnostics"];
     let independent = &stats["independent_diagnostics"];
-    let verdict_total = sum(flow, &[
-        "evidence_corroborated","evidence_mixed_candidate_corroborated","evidence_disagreement",
-        "evidence_independent_only","evidence_flow_only","evidence_no_evidence",
-        "evidence_unresolved_conflict","evidence_independent_unavailable","evidence_flow_unavailable"
-    ])?;
+    let verdict_total = sum(
+        flow,
+        &[
+            "evidence_corroborated",
+            "evidence_mixed_candidate_corroborated",
+            "evidence_disagreement",
+            "evidence_independent_only",
+            "evidence_flow_only",
+            "evidence_no_evidence",
+            "evidence_unresolved_conflict",
+            "evidence_independent_unavailable",
+            "evidence_flow_unavailable",
+        ],
+    )?;
     let samples = number(independent, "samples")?;
-    if packets == 0 || sum(stats, &["parsed","unparsed"])? != packets
-        || compared == 0 || compared.checked_add(number(stats,"out_of_scope")?) != Some(parsed)
+    if packets == 0
+        || sum(stats, &["parsed", "unparsed"])? != packets
+        || compared == 0
+        || compared.checked_add(number(stats, "out_of_scope")?) != Some(parsed)
         || verdict_total != compared
-        || sum(independent,&["successful_samples","failed_samples"])? != samples
+        || sum(independent, &["successful_samples", "failed_samples"])? != samples
         || (mode == "observe" && forwarded != 0)
         || (mode == "passthrough" && forwarded > packets)
     {
@@ -150,9 +184,9 @@ mod tests {
         let a = run("observe");
         let mut b = run("passthrough");
         b.research_profile.seconds = 30;
-        assert!(compare_runs(&a,&b).is_err());
+        assert!(compare_runs(&a, &b).is_err());
         b.research_profile.seconds = 60;
         b.stats["flow_diagnostics"]["evidence_mixed_candidate_corroborated"] = json!(4);
-        assert!(compare_runs(&a,&b).is_err());
+        assert!(compare_runs(&a, &b).is_err());
     }
 }

@@ -391,9 +391,18 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let report = research::compare(
                 &PathBuf::from(o.required("--observe-report")?),
                 &PathBuf::from(o.required("--passthrough-report")?),
-            ).map_err(|e| CliError::new(3, e))?;
+            )
+            .map_err(|e| CliError::new(3, e))?;
             // Same structured result in human and machine modes; no network access.
-            println!("{}", if o.json { report.to_string() } else { serde_json::to_string_pretty(&report).map_err(|e| CliError::new(3, e.to_string()))? });
+            println!(
+                "{}",
+                if o.json {
+                    report.to_string()
+                } else {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| CliError::new(3, e.to_string()))?
+                }
+            );
             Ok(0)
         }
         "run" => {
