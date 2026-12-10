@@ -45,9 +45,8 @@ impl SocketEvidenceTable {
 
     fn cleanup(&mut self, now: Instant) {
         if now.saturating_duration_since(self.last_cleanup) >= Duration::from_secs(1) {
-            self.records.retain(|_, value| {
-                now.saturating_duration_since(value.observed_at) < self.ttl
-            });
+            self.records
+                .retain(|_, value| now.saturating_duration_since(value.observed_at) < self.ttl);
             self.last_cleanup = now;
         }
     }
@@ -72,9 +71,11 @@ impl SocketEvidenceTable {
             return false;
         }
         let id = (key, endpoint);
-        if self.records.get(&id).is_some_and(|value| {
-            now.saturating_duration_since(value.observed_at) >= self.ttl
-        }) {
+        if self
+            .records
+            .get(&id)
+            .is_some_and(|value| now.saturating_duration_since(value.observed_at) >= self.ttl)
+        {
             self.records.remove(&id);
         }
         if let Some(value) = self.records.get_mut(&id) {
@@ -109,9 +110,11 @@ impl SocketEvidenceTable {
     ) -> SocketComparison {
         self.cleanup(now);
         let id = (key, endpoint);
-        if self.records.get(&id).is_some_and(|value| {
-            now.saturating_duration_since(value.observed_at) >= self.ttl
-        }) {
+        if self
+            .records
+            .get(&id)
+            .is_some_and(|value| now.saturating_duration_since(value.observed_at) >= self.ttl)
+        {
             self.records.remove(&id);
         }
         let Some(value) = self.records.get(&id) else {
@@ -184,7 +187,16 @@ mod tests {
             SocketComparison::Unverified
         );
         assert_eq!(
-            table.compare_flow(FlowKey { source_port: 50001, ..key() }, 2, 20, Some(&owner), now),
+            table.compare_flow(
+                FlowKey {
+                    source_port: 50001,
+                    ..key()
+                },
+                2,
+                20,
+                Some(&owner),
+                now
+            ),
             SocketComparison::Missing
         );
     }
@@ -214,7 +226,25 @@ mod tests {
         let now = Instant::now();
         let mut table = SocketEvidenceTable::new(8, Duration::from_secs(60), now);
         assert!(!table.observe_connect(key(), 0, 10, None, now));
-        assert!(!table.observe_connect(FlowKey { source_port: 0, ..key() }, 1, 10, None, now));
-        assert!(!table.observe_connect(FlowKey { transport: Transport::Udp, ..key() }, 1, 10, None, now));
+        assert!(!table.observe_connect(
+            FlowKey {
+                source_port: 0,
+                ..key()
+            },
+            1,
+            10,
+            None,
+            now
+        ));
+        assert!(!table.observe_connect(
+            FlowKey {
+                transport: Transport::Udp,
+                ..key()
+            },
+            1,
+            10,
+            None,
+            now
+        ));
     }
 }

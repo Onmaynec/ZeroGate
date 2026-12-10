@@ -174,7 +174,8 @@ impl Config {
         }
         self.compile_application_scope()?;
         if self.socket_evidence
-            && (self.applications.is_empty() || !self.targets().any(|t| t.transport == Transport::Tcp))
+            && (self.applications.is_empty()
+                || !self.targets().any(|t| t.transport == Transport::Tcp))
         {
             return Err("socket_evidence requires an application scope and a TCP target".into());
         }
@@ -255,14 +256,21 @@ impl Config {
         if !self.socket_evidence {
             return Err("socket_evidence is disabled".into());
         }
-        let mut ports = self.targets()
+        let mut ports = self
+            .targets()
             .filter(|target| target.transport == Transport::Tcp)
             .map(|target| target.port)
             .collect::<Vec<_>>();
         ports.sort_unstable();
         ports.dedup();
-        let clauses = ports.iter().map(|port| format!("remotePort == {port}")).collect::<Vec<_>>().join(" or ");
-        Ok(format!("event == CONNECT and outbound and !loopback and protocol == 6 and ({clauses})"))
+        let clauses = ports
+            .iter()
+            .map(|port| format!("remotePort == {port}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        Ok(format!(
+            "event == CONNECT and outbound and !loopback and protocol == 6 and ({clauses})"
+        ))
     }
 
     /// Каждая цель — неделимая тройка IP, порт и транспорт.

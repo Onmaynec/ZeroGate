@@ -441,7 +441,8 @@ fn flow_key_from_address(address: &Address) -> Option<(u64, u64, u32, FlowKey)> 
 fn socket_connect_from_address(address: &Address) -> Option<(u64, u64, u32, FlowKey)> {
     let layer = address.flags & 0xff;
     let event = (address.flags >> 8) & 0xff;
-    if layer != 3 || event != 4 || address.flags & (1 << 17) == 0 || address.flags & (1 << 18) != 0 {
+    if layer != 3 || event != 4 || address.flags & (1 << 17) == 0 || address.flags & (1 << 18) != 0
+    {
         return None;
     }
     let decoded = decode_endpoint_details(address)?;
@@ -518,7 +519,12 @@ struct SocketMonitor {
 }
 
 impl SocketMonitor {
-    fn start(dir: &Path, config: Config, shutdown: Shutdown, close: Close) -> Result<Self, BackendError> {
+    fn start(
+        dir: &Path,
+        config: Config,
+        shutdown: Shutdown,
+        close: Close,
+    ) -> Result<Self, BackendError> {
         let filter = CString::new(config.socket_filter().map_err(BackendError)?)
             .map_err(|_| BackendError("Invalid SOCKET filter".into()))?;
         let source = SocketSource {
@@ -549,7 +555,9 @@ impl SocketMonitor {
                     for (param, value) in [(0, 4096), (1, 1000), (2, 4_194_304)] {
                         if unsafe { (api.param)(handle, param, value) } == 0 {
                             let failure = error("WinDivertSetParam(SOCKET)", error_code());
-                            unsafe { (api.close)(handle); }
+                            unsafe {
+                                (api.close)(handle);
+                            }
                             return Err(failure.to_string());
                         }
                     }
@@ -572,7 +580,9 @@ impl SocketMonitor {
                 }
                 loop {
                     let mut address: Address = unsafe { zeroed() };
-                    if unsafe { (api.recv_sync)(handle, null_mut(), 0, null_mut(), &mut address) } == 0 {
+                    if unsafe { (api.recv_sync)(handle, null_mut(), 0, null_mut(), &mut address) }
+                        == 0
+                    {
                         let code = error_code();
                         if code != ERROR_NO_DATA {
                             if let Ok(mut stats) = worker_diagnostics.lock() {
@@ -585,7 +595,8 @@ impl SocketMonitor {
                         break;
                     };
                     stats.received = stats.received.saturating_add(1);
-                    let Some((endpoint, _, pid, key)) = socket_connect_from_address(&address) else {
+                    let Some((endpoint, _, pid, key)) = socket_connect_from_address(&address)
+                    else {
                         stats.rejected_address = stats.rejected_address.saturating_add(1);
                         continue;
                     };
@@ -604,7 +615,13 @@ impl SocketMonitor {
                     let Ok(mut table) = worker_source.table.lock() else {
                         break;
                     };
-                    if !table.observe_connect(key, endpoint, address.stamp, identity, Instant::now()) {
+                    if !table.observe_connect(
+                        key,
+                        endpoint,
+                        address.stamp,
+                        identity,
+                        Instant::now(),
+                    ) {
                         stats.record_rejected = stats.record_rejected.saturating_add(1);
                     }
                 }
@@ -619,21 +636,34 @@ impl SocketMonitor {
             }
             Err(_) => {
                 let _ = join.join();
-                return Err(BackendError("SOCKET collector stopped before startup".into()));
+                return Err(BackendError(
+                    "SOCKET collector stopped before startup".into(),
+                ));
             }
         };
-        Ok(Self { handle, shutdown, close, join: Some(join), source, diagnostics })
+        Ok(Self {
+            handle,
+            shutdown,
+            close,
+            join: Some(join),
+            source,
+            diagnostics,
+        })
     }
 }
 
 impl Drop for SocketMonitor {
     fn drop(&mut self) {
         self.source.running.store(false, Ordering::Release);
-        unsafe { (self.shutdown)(self.handle as Handle, 1); }
+        unsafe {
+            (self.shutdown)(self.handle as Handle, 1);
+        }
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
-        unsafe { (self.close)(self.handle as Handle); }
+        unsafe {
+            (self.close)(self.handle as Handle);
+        }
     }
 }
 
@@ -782,13 +812,28 @@ impl FlowMonitor {
                                 };
                                 if let Some(source) = &socket_source {
                                     if key.transport == PacketTransport::Tcp {
-                                        let comparison = source.compare(key, endpoint_id, address.stamp, identity.as_ref());
+                                        let comparison = source.compare(
+                                            key,
+                                            endpoint_id,
+                                            address.stamp,
+                                            identity.as_ref(),
+                                        );
                                         let counter = match comparison {
-                                            Some(SocketComparison::Agree) => &mut stats.socket_agree,
-                                            Some(SocketComparison::Conflict) => &mut stats.socket_conflict,
-                                            Some(SocketComparison::Missing) => &mut stats.socket_missing,
-                                            Some(SocketComparison::Unverified) => &mut stats.socket_unverified,
-                                            Some(SocketComparison::LaterThanFlow) => &mut stats.socket_later_than_flow,
+                                            Some(SocketComparison::Agree) => {
+                                                &mut stats.socket_agree
+                                            }
+                                            Some(SocketComparison::Conflict) => {
+                                                &mut stats.socket_conflict
+                                            }
+                                            Some(SocketComparison::Missing) => {
+                                                &mut stats.socket_missing
+                                            }
+                                            Some(SocketComparison::Unverified) => {
+                                                &mut stats.socket_unverified
+                                            }
+                                            Some(SocketComparison::LaterThanFlow) => {
+                                                &mut stats.socket_later_than_flow
+                                            }
                                             None => &mut stats.socket_unavailable,
                                         };
                                         *counter = counter.saturating_add(1);
@@ -974,7 +1019,12 @@ impl Native {
         // Start metadata collection before the NETWORK handle so new flows are not missed
         // merely because the packet receiver opened first.
         let socket_monitor = if config.socket_evidence {
-            Some(SocketMonitor::start(dir, config.clone(), api.shutdown, api.close)?)
+            Some(SocketMonitor::start(
+                dir,
+                config.clone(),
+                api.shutdown,
+                api.close,
+            )?)
         } else {
             None
         };
@@ -986,7 +1036,9 @@ impl Native {
                 config.clone(),
                 api.shutdown,
                 api.close,
-                socket_monitor.as_ref().map(|monitor| monitor.source.clone()),
+                socket_monitor
+                    .as_ref()
+                    .map(|monitor| monitor.source.clone()),
             )?)
         };
         let event = unsafe { CreateEventW(null(), 1, 0, null()) };
