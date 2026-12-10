@@ -28,3 +28,7 @@ Sources: [GetExtendedTcpTable](https://learn.microsoft.com/en-us/windows/win32/a
 - Local tests verify no forwarding regressions, exact response bodies and cleanup. Compare repeatability and sample coverage. Short-lived flows can be missed.
 - ETW provider schema and loss/clock validation, and independent identity agreement must be physically demonstrated before a later packet-level policy change.
 - No known/allow decision based solely on IP Helper, SOCKET agreement, numeric PID4, or timing proximity. Unresolved mixed groups remain unknown/direct. FR-007 remains open.
+
+## Offline comparison
+
+`zerogate research compare --observe-report observe.json --passthrough-report passthrough.json --json` reads only alpha.12 stopped run reports with matching visible research profile settings, validates aggregate counter partitions and produces a side-by-side comparison. It cannot prove exact target equality, requests, response integrity, causal origin or attribution acceptance. New run-report fields are additive: version, mode, and non-identifying research profile settings. Keep JSON stdout separate from stderr when recording. No network or driver access by compare.

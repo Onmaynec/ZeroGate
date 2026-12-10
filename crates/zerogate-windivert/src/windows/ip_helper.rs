@@ -244,7 +244,7 @@ impl IpHelperMonitor {
             .take()
             .and_then(|join| join.join().ok())
             .unwrap_or(IndependentDiagnostics {
-                failed_samples: 1,
+                worker_failed: true,
                 ..IndependentDiagnostics::default()
             })
     }

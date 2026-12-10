@@ -42,24 +42,24 @@ try {
     $examined = 0
     $selected = 0
     Get-WinEvent -Path $file.FullName -Oldest -MaxEvents 100001 | ForEach-Object {
-        $event = $_
+        $record = $_
         try {
             $examined++
-            if ($examined -le 100000 -and $event.ProviderName -eq $provider) {
+            if ($examined -le 100000 -and $record.ProviderName -eq $provider) {
                 $selected++
-                [xml]$xml = $event.ToXml()
+                [xml]$xml = $record.ToXml()
                 $names = @($xml.Event.EventData.Data | ForEach-Object {
                     if ($_ -is [System.Xml.XmlElement]) { $_.GetAttribute('Name') }
                 } | Where-Object { $_ -match '^[A-Za-z_][A-Za-z0-9_.-]{0,63}$' })
-                $key = "$($event.Id):$($event.Version):$($event.Opcode):$($names -join ',')"
+                $key = "$($record.Id):$($record.Version):$($record.Opcode):$($names -join ',')"
                 if (-not $counts.ContainsKey($key)) {
                     if ($counts.Count -ge 256) { throw 'Too many distinct event schemas; report incomplete.' }
-                    $counts[$key] = [ordered]@{ id=$event.Id; version=$event.Version; opcode=$event.Opcode; fields=$names; count=0 }
+                    $counts[$key] = [ordered]@{ id=$record.Id; version=$record.Version; opcode=$record.Opcode; fields=$names; count=0 }
                 }
                 $counts[$key].count++
             }
         } finally {
-            $event.Dispose()
+            $record.Dispose()
         }
     }
     [ordered]@{

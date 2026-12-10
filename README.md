@@ -33,6 +33,7 @@ ZeroGate — открытый проект на Rust для локальной �
 - [Extended Transport](docs/architecture/EXTENDED_TRANSPORT.md) — DNS/UDP, QUIC и границы диагностики.
 - [Process-aware Scope](docs/architecture/PROCESS_AWARE_SCOPE.md) — WinDivert FLOW, PID reuse, endpoint correlation и fail-open.
 - [DNS-over-TCP](docs/architecture/DNS_TCP.md) — ограниченная диагностика TCP-префикса.
+- [Independent Evidence Architecture](docs/architecture/INDEPENDENT_EVIDENCE.md) — независимые наблюдения и протокол исследования.
 - [История изменений](CHANGELOG.md).
 
 ## Дорожная карта

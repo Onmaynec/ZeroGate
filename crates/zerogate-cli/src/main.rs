@@ -1,6 +1,7 @@
 //! Командный интерфейс ZeroGate. Сообщения stderr, результат stdout.
 #![forbid(unsafe_code)]
 mod connectivity;
+mod research;
 
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, env, path::PathBuf, process::ExitCode};
@@ -20,6 +21,7 @@ const HELP: &str = r#"ZeroGate — Advanced Connectivity Diagnostics (alpha)
   zerogate strategy validate --strategy ФАЙЛ [--json]
   zerogate lab run --strategy ФАЙЛ [--scenario СЦЕНАРИЙ] [--json]
   zerogate lab compare --suite ФАЙЛ [--json]
+  zerogate research compare --observe-report ФАЙЛ --passthrough-report ФАЙЛ [--json]
   Сценарии: tcp4, tcp6, tls4, tls6, tls4_records, tls6_records
   zerogate run --target IP --port ПОРТ [--transport tcp|udp]
                [--mode observe|passthrough] [--seconds 1..3600]
@@ -384,6 +386,16 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             });
             Ok(if report.passed { 0 } else { 10 })
         }
+        "research" if args.get(1).map(String::as_str) == Some("compare") => {
+            let o = Options::parse(&args[2..], &["--observe-report", "--passthrough-report"])?;
+            let report = research::compare(
+                &PathBuf::from(o.required("--observe-report")?),
+                &PathBuf::from(o.required("--passthrough-report")?),
+            ).map_err(|e| CliError::new(3, e))?;
+            // Same structured result in human and machine modes; no network access.
+            println!("{}", if o.json { report.to_string() } else { serde_json::to_string_pretty(&report).map_err(|e| CliError::new(3, e.to_string()))? });
+            Ok(0)
+        }
         "run" => {
             let o = Options::parse(
                 &args[1..],
@@ -419,7 +431,7 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 zerogate_windivert::run(&c, &dir).map_err(|e| CliError::new(10, e.to_string()))?;
             emit(
                 o.json,
-                json!({"schema_version":1,"status":"stopped","strategy":strategy.as_ref().map(|s|&s.id),"stats":s}),
+                json!({"schema_version":1,"version":VERSION,"mode":c.mode,"research_profile":{"seconds":c.seconds,"target_count":c.targets().count(),"application_count":c.applications.len(),"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence},"status":"stopped","strategy":strategy.as_ref().map(|s|&s.id),"stats":s}),
                 || {
                     println!("Перехват остановлен. Пакеты: {}; байты: {}; отправлено: {}; разобрано: {}; не разобрано: {}; активные потоки: {}; лимит потоков: {}",s.packets,s.bytes,s.forwarded,s.parsed,s.unparsed,s.active_flows,s.flow_limit_hits);
                     println!("HTTP: {}; TLS ClientHello: {}; DNS: запросы {}, ответы {}, ошибки {}, truncated {}; QUIC: кандидаты {}, Initial {}, 0-RTT {}, Handshake {}, Retry {}, VN {}; вне области: {}; остановка: {:?}",s.protocols.http_requests,s.protocols.tls_client_hellos,s.protocols.dns_queries,s.protocols.dns_responses,s.protocols.dns_errors,s.protocols.dns_truncated,s.protocols.quic_candidates,s.protocols.quic_initial,s.protocols.quic_zero_rtt,s.protocols.quic_handshake,s.protocols.quic_retry,s.protocols.quic_version_negotiation,s.out_of_scope,s.stop_reason);

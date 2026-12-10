@@ -537,6 +537,7 @@ pub struct IndependentDiagnostics {
     pub snapshot_failed: u64,
     pub rejected_samples: u64,
     pub last_api_error: Option<u32>,
+    pub worker_failed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
