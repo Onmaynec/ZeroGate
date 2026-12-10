@@ -58,3 +58,7 @@
 ## Повторная приёмка alpha.7
 
 Alpha.6 scoped Observe: 200 parsed, 80 matched, 80 excluded, 40 unknown, 40 established/deleted, 0 snapshot failures. Scoped Passthrough: 200 parsed/forwarded, 200 unknown, 80 established, 40 deleted, 40 snapshot failures. На одном и том же контролируемом TCP/HTTP стенде повторить оба режима с двумя приложениями, подтвердить HTTP-ответы и контрольную сумму до/во время/после. Сравнить `snapshot_*`, `duplicate_endpoint`, `additional_endpoint`, `conflicting_endpoint`, `lookup_*`; если matched/excluded остаются нулевыми, attribution не принята. Нельзя считать неизвестный PID подтверждённым владельцем. IPv6/UDP и нагрузка по-прежнему не проверены.
+
+## Повторная приёмка alpha.8
+
+Повторить alpha.7 локальный Observe/Passthrough сценарий с двумя процессами. Сравнить snapshot_path_failed с суммой пяти подкатегорий, parent relation counts с established, additional subsets с additional_endpoint. Успешный возврат всех пакетов и HTTP-ответы проверяются независимо от attribution. Ненулевые matched/excluded и проверенная принадлежность обязательны для принятия scoped Passthrough; наличие PID 4, System label или parent link само по себе недостаточно. Не публиковать локальные идентификаторы. Проверки за пределами локального IPv4/TCP стенда остаются открытыми.

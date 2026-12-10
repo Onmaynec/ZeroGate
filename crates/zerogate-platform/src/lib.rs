@@ -97,6 +97,7 @@ pub fn normalize_executable_path(value: &str) -> Result<String, String> {
 #[derive(Debug, Clone)]
 struct EndpointOwner {
     identity: Option<ProcessIdentity>,
+    parent_id: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -114,6 +115,17 @@ pub enum EstablishOutcome {
     Duplicate,
     Conflict,
     Rejected,
+}
+
+/// Observational relationship to already recorded endpoints in the same tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentRelation {
+    None,
+    SelfReference,
+    ObservedParent,
+    ObservedChild,
+    SharedParent,
+    Unobserved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,9 +202,71 @@ impl ProcessFlowTable {
         identity: Option<ProcessIdentity>,
         now: Instant,
     ) -> EstablishOutcome {
+        self.established_with_parent(key, endpoint_id, 0, identity, now)
+    }
+
+    pub fn parent_relation(
+        &self,
+        key: FlowKey,
+        endpoint_id: u64,
+        parent_id: u64,
+        now: Instant,
+    ) -> ParentRelation {
+        if endpoint_id != 0 && parent_id == endpoint_id {
+            return ParentRelation::SelfReference;
+        }
+        let group = self
+            .entries
+            .get(&key)
+            .filter(|group| now.saturating_duration_since(group.last_seen) < self.ttl);
+        if let Some(group) = group {
+            if parent_id != 0 && group.owners.contains_key(&parent_id) {
+                return ParentRelation::ObservedParent;
+            }
+            if endpoint_id != 0
+                && group
+                    .owners
+                    .iter()
+                    .any(|(&id, owner)| id != endpoint_id && owner.parent_id == Some(endpoint_id))
+            {
+                return ParentRelation::ObservedChild;
+            }
+            if parent_id != 0
+                && group
+                    .owners
+                    .iter()
+                    .any(|(&id, owner)| id != endpoint_id && owner.parent_id == Some(parent_id))
+            {
+                return ParentRelation::SharedParent;
+            }
+        }
+        if parent_id == 0 {
+            ParentRelation::None
+        } else {
+            ParentRelation::Unobserved
+        }
+    }
+
+    pub fn established_with_parent(
+        &mut self,
+        key: FlowKey,
+        endpoint_id: u64,
+        parent_id: u64,
+        identity: Option<ProcessIdentity>,
+        now: Instant,
+    ) -> EstablishOutcome {
         self.cleanup_if_due(now);
         if endpoint_id == 0 {
             return EstablishOutcome::Rejected;
+        }
+        let parent_id = (parent_id != 0 && parent_id != endpoint_id).then_some(parent_id);
+        // Never revive an expired group's owners on a new establishment.
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|group| now.saturating_duration_since(group.last_seen) >= self.ttl)
+        {
+            self.entries.remove(&key);
         }
         if !self.entries.contains_key(&key) && self.entries.len() >= self.max {
             return EstablishOutcome::Rejected;
@@ -204,6 +278,10 @@ impl ProcessFlowTable {
         });
         group.last_seen = now;
         if let Some(owner) = group.owners.get_mut(&endpoint_id) {
+            // Parent metadata is diagnostic only; inconsistent reports are not linked.
+            if owner.parent_id != parent_id {
+                owner.parent_id = None;
+            }
             if owner.identity == identity {
                 return EstablishOutcome::Duplicate;
             }
@@ -221,7 +299,13 @@ impl ProcessFlowTable {
         } else {
             EstablishOutcome::AdditionalEndpoint
         };
-        group.owners.insert(endpoint_id, EndpointOwner { identity });
+        group.owners.insert(
+            endpoint_id,
+            EndpointOwner {
+                identity,
+                parent_id,
+            },
+        );
         outcome
     }
 
@@ -454,6 +538,61 @@ mod tests {
         assert!(table.deleted(key(), 1, now));
         assert!(table.established(key(), 1, Some(owner.clone()), now));
         assert_eq!(table.lookup_detail(key(), now), FlowLookup::Known(owner));
+    }
+
+    #[test]
+    fn parent_metadata_never_grants_identity_to_unknown_endpoint() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
+        let owner = identity(10, 100, r"C:\Apps\one.exe");
+        assert_eq!(
+            table.parent_relation(key(), 2, 1, now),
+            ParentRelation::Unobserved
+        );
+        assert_eq!(
+            table.established_with_parent(key(), 2, 1, None, now),
+            EstablishOutcome::Inserted
+        );
+        assert_eq!(
+            table.parent_relation(key(), 1, 0, now),
+            ParentRelation::ObservedChild
+        );
+        assert_eq!(
+            table.parent_relation(key(), 3, 1, now),
+            ParentRelation::SharedParent
+        );
+        assert_eq!(
+            table.parent_relation(key(), 4, 4, now),
+            ParentRelation::SelfReference
+        );
+        assert_eq!(
+            table.established_with_parent(key(), 1, 0, Some(owner.clone()), now),
+            EstablishOutcome::AdditionalEndpoint
+        );
+        assert_eq!(
+            table.parent_relation(key(), 3, 1, now),
+            ParentRelation::ObservedParent
+        );
+        assert_eq!(table.lookup_detail(key(), now), FlowLookup::Ambiguous);
+        assert!(table.deleted(key(), 2, now));
+        assert_eq!(table.lookup_detail(key(), now), FlowLookup::Known(owner));
+    }
+
+    #[test]
+    fn expired_parent_group_is_not_reused() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(150);
+        let mut table = ProcessFlowTable::new(8, Duration::from_millis(100), now);
+        assert!(table.established(key(), 1, Some(identity(10, 100, r"C:\a.exe")), now));
+        assert_eq!(
+            table.parent_relation(key(), 2, 1, later),
+            ParentRelation::Unobserved
+        );
+        assert_eq!(
+            table.established_with_parent(key(), 2, 1, None, later),
+            EstablishOutcome::Inserted
+        );
+        assert_eq!(table.lookup_detail(key(), later), FlowLookup::UnknownOwner);
     }
 
     #[test]

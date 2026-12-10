@@ -18,7 +18,7 @@ use zerogate_core::{pump, Config, FlowDiagnostics, RunMode, Stats};
 use zerogate_packet::{FlowKey, Transport as PacketTransport};
 use zerogate_platform::{
     normalize_executable_path, BackendError, EstablishOutcome, FlowLookup, PacketBackend,
-    ProcessFlowTable, ProcessIdentity, Received,
+    ParentRelation, ProcessFlowTable, ProcessIdentity, Received,
 };
 
 type Handle = *mut c_void;
@@ -295,7 +295,11 @@ enum SnapshotFailure {
     Open,
     Times,
     Creation,
-    Path,
+    PathQuery(u32),
+    PathLength,
+    PathUtf16,
+    PathValidation,
+    PathSystemLabel,
 }
 
 fn record_snapshot_failure(stats: &mut FlowDiagnostics, reason: SnapshotFailure) {
@@ -306,9 +310,59 @@ fn record_snapshot_failure(stats: &mut FlowDiagnostics, reason: SnapshotFailure)
         SnapshotFailure::Open => &mut stats.snapshot_open_failed,
         SnapshotFailure::Times => &mut stats.snapshot_times_failed,
         SnapshotFailure::Creation => &mut stats.snapshot_creation_invalid,
-        SnapshotFailure::Path => &mut stats.snapshot_path_failed,
+        SnapshotFailure::PathQuery(code) => {
+            stats.snapshot_path_failed = stats.snapshot_path_failed.saturating_add(1);
+            if code == 5 {
+                stats.snapshot_path_query_access_denied =
+                    stats.snapshot_path_query_access_denied.saturating_add(1);
+            } else {
+                stats.snapshot_path_query_other_error =
+                    stats.snapshot_path_query_other_error.saturating_add(1);
+            }
+            &mut stats.snapshot_path_query_failed
+        }
+        SnapshotFailure::PathLength => {
+            stats.snapshot_path_failed = stats.snapshot_path_failed.saturating_add(1);
+            &mut stats.snapshot_path_length_invalid
+        }
+        SnapshotFailure::PathUtf16 => {
+            stats.snapshot_path_failed = stats.snapshot_path_failed.saturating_add(1);
+            &mut stats.snapshot_path_utf16_invalid
+        }
+        SnapshotFailure::PathValidation => {
+            stats.snapshot_path_failed = stats.snapshot_path_failed.saturating_add(1);
+            &mut stats.snapshot_path_validation_failed
+        }
+        SnapshotFailure::PathSystemLabel => {
+            stats.snapshot_path_failed = stats.snapshot_path_failed.saturating_add(1);
+            &mut stats.snapshot_path_system_label
+        }
     };
     *counter = counter.saturating_add(1);
+}
+
+fn record_parent_relation(stats: &mut FlowDiagnostics, relation: ParentRelation) {
+    let counter = match relation {
+        ParentRelation::None => &mut stats.parent_none,
+        ParentRelation::SelfReference => &mut stats.parent_self,
+        ParentRelation::ObservedParent => &mut stats.parent_observed,
+        ParentRelation::ObservedChild => &mut stats.child_observed,
+        ParentRelation::SharedParent => &mut stats.parent_shared,
+        ParentRelation::Unobserved => &mut stats.parent_unobserved,
+    };
+    *counter = counter.saturating_add(1);
+}
+
+fn decode_process_image(path: &[u16], length: usize) -> Result<String, SnapshotFailure> {
+    if length == 0 || length > path.len() {
+        return Err(SnapshotFailure::PathLength);
+    }
+    let image = String::from_utf16(&path[..length]).map_err(|_| SnapshotFailure::PathUtf16)?;
+    // Diagnostic classification, not identity. A label is not a verified executable.
+    if image.eq_ignore_ascii_case("System") {
+        return Err(SnapshotFailure::PathSystemLabel);
+    }
+    normalize_executable_path(&image).map_err(|_| SnapshotFailure::PathValidation)
 }
 
 fn snapshot_process(
@@ -340,14 +394,10 @@ fn snapshot_process(
 
     let mut path = vec![0u16; 32_768];
     let mut length = path.len() as u32;
-    if unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) } == 0
-        || length == 0
-        || length as usize > path.len()
-    {
-        return Err(SnapshotFailure::Path);
+    if unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) } == 0 {
+        return Err(SnapshotFailure::PathQuery(error_code()));
     }
-    let image = String::from_utf16(&path[..length as usize]).map_err(|_| SnapshotFailure::Path)?;
-    let executable = normalize_executable_path(&image).map_err(|_| SnapshotFailure::Path)?;
+    let executable = decode_process_image(&path, length as usize)?;
     Ok(ProcessIdentity {
         pid,
         created_at,
@@ -370,7 +420,7 @@ fn flow_ip(raw: &[u8]) -> Option<std::net::IpAddr> {
     )
 }
 
-fn flow_key_from_address(address: &Address) -> Option<(u64, u32, FlowKey)> {
+fn flow_key_from_address(address: &Address) -> Option<(u64, u64, u32, FlowKey)> {
     // FLOW_ESTABLISHED must be outbound. FLOW_DELETED can be directionless;
     // endpoint ID + exact tuple still make deletion safe.
     let layer = address.flags & 0xff;
@@ -381,6 +431,7 @@ fn flow_key_from_address(address: &Address) -> Option<(u64, u32, FlowKey)> {
     }
     let details = &address.details;
     let endpoint_id = u64::from_le_bytes(details.get(0..8)?.try_into().ok()?);
+    let parent_id = u64::from_le_bytes(details.get(8..16)?.try_into().ok()?);
     let pid = u32::from_le_bytes(details.get(16..20)?.try_into().ok()?);
     let local = flow_ip(details.get(20..36)?)?;
     let remote = flow_ip(details.get(36..52)?)?;
@@ -393,6 +444,7 @@ fn flow_key_from_address(address: &Address) -> Option<(u64, u32, FlowKey)> {
     };
     Some((
         endpoint_id,
+        parent_id,
         pid,
         FlowKey {
             source: local,
@@ -511,7 +563,8 @@ impl FlowMonitor {
                     };
                     stats.received = stats.received.saturating_add(1);
                     let event = (address.flags >> 8) & 0xff;
-                    let Some((endpoint_id, pid, key)) = flow_key_from_address(&address) else {
+                    let Some((endpoint_id, parent_id, pid, key)) = flow_key_from_address(&address)
+                    else {
                         stats.rejected_address = stats.rejected_address.saturating_add(1);
                         continue;
                     };
@@ -527,6 +580,17 @@ impl FlowMonitor {
                                     .map_err(|_| SnapshotFailure::Clock)
                                     .and_then(|clock| snapshot_process(pid, address.stamp, clock));
                                 stats.established = stats.established.saturating_add(1);
+                                let relation =
+                                    table.parent_relation(key, endpoint_id, parent_id, now);
+                                record_parent_relation(&mut stats, relation);
+                                // PID 4 is only an observation; never an attribution rule.
+                                if pid == 4 {
+                                    stats.established_pid4 =
+                                        stats.established_pid4.saturating_add(1);
+                                    if snapshot.is_err() {
+                                        stats.failed_pid4 = stats.failed_pid4.saturating_add(1);
+                                    }
+                                }
                                 let identity = match snapshot {
                                     Ok(identity) => Some(identity),
                                     Err(reason) => {
@@ -534,21 +598,40 @@ impl FlowMonitor {
                                         None
                                     }
                                 };
-                                let counter =
-                                    match table.established_detail(key, endpoint_id, identity, now)
-                                    {
-                                        EstablishOutcome::Inserted => continue,
-                                        EstablishOutcome::AdditionalEndpoint => {
-                                            &mut stats.additional_endpoint
+                                let failed = identity.is_none();
+                                let outcome = table.established_with_parent(
+                                    key,
+                                    endpoint_id,
+                                    parent_id,
+                                    identity,
+                                    now,
+                                );
+                                let counter = match outcome {
+                                    EstablishOutcome::Inserted => continue,
+                                    EstablishOutcome::AdditionalEndpoint => {
+                                        if failed {
+                                            stats.additional_snapshot_failed =
+                                                stats.additional_snapshot_failed.saturating_add(1);
                                         }
-                                        EstablishOutcome::Duplicate => {
-                                            &mut stats.duplicate_endpoint
+                                        if pid == 4 {
+                                            stats.additional_pid4 =
+                                                stats.additional_pid4.saturating_add(1);
                                         }
-                                        EstablishOutcome::Conflict => {
-                                            &mut stats.conflicting_endpoint
+                                        if matches!(
+                                            relation,
+                                            ParentRelation::ObservedParent
+                                                | ParentRelation::ObservedChild
+                                                | ParentRelation::SharedParent
+                                        ) {
+                                            stats.additional_parent_linked =
+                                                stats.additional_parent_linked.saturating_add(1);
                                         }
-                                        EstablishOutcome::Rejected => &mut stats.table_rejected,
-                                    };
+                                        &mut stats.additional_endpoint
+                                    }
+                                    EstablishOutcome::Duplicate => &mut stats.duplicate_endpoint,
+                                    EstablishOutcome::Conflict => &mut stats.conflicting_endpoint,
+                                    EstablishOutcome::Rejected => &mut stats.table_rejected,
+                                };
                                 *counter = counter.saturating_add(1);
                             }
                             2 => {
@@ -955,8 +1038,9 @@ mod process_flow_tests {
     #[test]
     fn flow_address_maps_ipv4_and_host_order_ports_to_packet_tuple() {
         let address = flow_address();
-        let (endpoint, pid, key) = flow_key_from_address(&address).unwrap();
+        let (endpoint, parent, pid, key) = flow_key_from_address(&address).unwrap();
         assert_eq!(endpoint, 900);
+        assert_eq!(parent, 700);
         assert_eq!(pid, 42);
         assert_eq!(
             key,
@@ -984,7 +1068,7 @@ mod process_flow_tests {
             "2001:db8::20".parse::<Ipv6Addr>().unwrap(),
         );
         address.details[56] = 17;
-        let (_, _, key) = flow_key_from_address(&address).unwrap();
+        let (_, _, _, key) = flow_key_from_address(&address).unwrap();
         assert_eq!(key.source, "2001:db8::10".parse::<IpAddr>().unwrap());
         assert_eq!(key.destination, "2001:db8::20".parse::<IpAddr>().unwrap());
         assert_eq!(key.transport, PacketTransport::Udp);
@@ -1039,13 +1123,53 @@ mod process_flow_tests {
             SnapshotFailure::Open,
             SnapshotFailure::Times,
             SnapshotFailure::Creation,
-            SnapshotFailure::Path,
+            SnapshotFailure::PathQuery(5),
+            SnapshotFailure::PathQuery(87),
+            SnapshotFailure::PathLength,
+            SnapshotFailure::PathUtf16,
+            SnapshotFailure::PathValidation,
+            SnapshotFailure::PathSystemLabel,
         ] {
             record_snapshot_failure(&mut stats, reason);
         }
-        assert_eq!(stats.snapshot_failed, 6);
+        assert_eq!(stats.snapshot_failed, 11);
+        assert_eq!(stats.snapshot_path_failed, 6);
+        assert_eq!(stats.snapshot_path_query_failed, 2);
+        assert_eq!(stats.snapshot_path_query_access_denied, 1);
+        assert_eq!(stats.snapshot_path_query_other_error, 1);
         assert_eq!(stats.snapshot_pid_zero, 1);
         assert_eq!(stats.snapshot_creation_invalid, 1);
+    }
+
+    #[test]
+    fn process_image_errors_are_distinct_and_labels_are_not_executables() {
+        assert_eq!(
+            decode_process_image(&[], 0),
+            Err(SnapshotFailure::PathLength)
+        );
+        assert_eq!(
+            decode_process_image(&[65], 2),
+            Err(SnapshotFailure::PathLength)
+        );
+        assert_eq!(
+            decode_process_image(&[0xd800], 1),
+            Err(SnapshotFailure::PathUtf16)
+        );
+        let system: Vec<u16> = "System".encode_utf16().collect();
+        assert_eq!(
+            decode_process_image(&system, system.len()),
+            Err(SnapshotFailure::PathSystemLabel)
+        );
+        let relative: Vec<u16> = "app.exe".encode_utf16().collect();
+        assert_eq!(
+            decode_process_image(&relative, relative.len()),
+            Err(SnapshotFailure::PathValidation)
+        );
+        let absolute: Vec<u16> = r"C:\Apps\One.EXE".encode_utf16().collect();
+        assert_eq!(
+            decode_process_image(&absolute, absolute.len()).unwrap(),
+            r"c:\apps\one.exe"
+        );
     }
 
     #[test]
