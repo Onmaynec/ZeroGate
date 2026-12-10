@@ -1,5 +1,12 @@
 # История изменений
 
+## [0.3.0-alpha.11] — Socket Evidence & Attribution Architecture
+
+- Новый opt-in SOCKET CONNECT metadata collector (SNIFF | RECV_ONLY), только TCP и app scope, портовый фильтр плюс точная проверка цели; по умолчанию выключен. Не открывает SOCKET policy и не отправляет данные.
+- Независимая bounded SocketEvidenceTable: exact tuple + Endpoint ID, QPC ordering, проверенная identity, sticky conflict, TTL 60 с, максимум 4096 наблюдений. Сравнение при FLOW_ESTABLISHED, без изменения решений lookup.
+- Отдельный socket_diagnostics, счётчики FLOW comparison (agree/conflict/missing/unverified/later/unavailable), план фильтра в CLI. Отсутствие записи не означает отсутствие владельца; CONNECT не подтверждает активный сокет. SOCKET_CLOSE не собирается в этом этапе, потому что pinned driver может не предоставлять remote tuple.
+- Тесты декодера, ограничений профиля и модели доказательств. Alpha.10: 205/205 forwarded, 205 unknown, 40 PID4-only, 165 mixed verified, Win32 error 31. Alpha.11 требует контролируемой физической приёмки; это не исправление per-packet attribution.
+
 ## [0.3.0-alpha.10] — System Flow Attribution & Reliability
 
 - Различены неподтверждённые endpoint с PID 4: только такие endpoint, смесь с единогласными проверенными владельцами, смесь с прочей неоднозначностью. Это диагностические подмножества unknown/ambiguous; PID 4 не игнорируется и не превращается в identity.

@@ -9,6 +9,9 @@ use std::{
 };
 use zerogate_packet::FlowKey;
 
+mod socket_evidence;
+pub use socket_evidence::{SocketComparison, SocketEvidenceTable};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Observe,

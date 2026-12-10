@@ -14,11 +14,12 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use zerogate_core::{pump, Config, FlowDiagnostics, RunMode, Stats};
+use zerogate_core::{pump, Config, FlowDiagnostics, RunMode, SocketDiagnostics, Stats};
 use zerogate_packet::{FlowKey, Transport as PacketTransport};
 use zerogate_platform::{
     normalize_executable_path, BackendError, EstablishOutcome, FlowLookup, PacketBackend,
-    ParentRelation, ProcessFlowTable, ProcessIdentity, Received, SystemEvidence,
+    ParentRelation, ProcessFlowTable, ProcessIdentity, Received, SocketComparison,
+    SocketEvidenceTable, SystemEvidence,
 };
 
 type Handle = *mut c_void;
@@ -434,6 +435,21 @@ fn flow_key_from_address(address: &Address) -> Option<(u64, u64, u32, FlowKey)> 
     if layer != 2 || (event == 1 && !outbound) || (event != 1 && event != 2) {
         return None;
     }
+    decode_endpoint_details(address)
+}
+
+fn socket_connect_from_address(address: &Address) -> Option<(u64, u64, u32, FlowKey)> {
+    let layer = address.flags & 0xff;
+    let event = (address.flags >> 8) & 0xff;
+    if layer != 3 || event != 4 || address.flags & (1 << 17) == 0 || address.flags & (1 << 18) != 0
+    {
+        return None;
+    }
+    let decoded = decode_endpoint_details(address)?;
+    (decoded.3.transport == PacketTransport::Tcp).then_some(decoded)
+}
+
+fn decode_endpoint_details(address: &Address) -> Option<(u64, u64, u32, FlowKey)> {
     let details = &address.details;
     let endpoint_id = u64::from_le_bytes(details.get(0..8)?.try_into().ok()?);
     let parent_id = u64::from_le_bytes(details.get(8..16)?.try_into().ok()?);
@@ -459,6 +475,196 @@ fn flow_key_from_address(address: &Address) -> Option<(u64, u64, u32, FlowKey)> 
             transport,
         },
     ))
+}
+
+#[derive(Clone)]
+struct SocketSource {
+    table: Arc<Mutex<SocketEvidenceTable>>,
+    running: Arc<AtomicBool>,
+}
+
+impl SocketSource {
+    fn compare(
+        &self,
+        key: FlowKey,
+        endpoint: u64,
+        stamp: i64,
+        identity: Option<&ProcessIdentity>,
+    ) -> Option<SocketComparison> {
+        let mut table = self.table.lock().ok()?;
+        if !self.running.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(table.compare_flow(key, endpoint, stamp, identity, Instant::now()))
+    }
+}
+
+struct SocketCleanup(SocketSource);
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Release);
+        if let Ok(mut table) = self.0.table.lock() {
+            table.clear();
+        }
+    }
+}
+
+struct SocketMonitor {
+    handle: usize,
+    shutdown: Shutdown,
+    close: Close,
+    join: Option<JoinHandle<()>>,
+    source: SocketSource,
+    diagnostics: Arc<Mutex<SocketDiagnostics>>,
+}
+
+impl SocketMonitor {
+    fn start(
+        dir: &Path,
+        config: Config,
+        shutdown: Shutdown,
+        close: Close,
+    ) -> Result<Self, BackendError> {
+        let filter = CString::new(config.socket_filter().map_err(BackendError)?)
+            .map_err(|_| BackendError("Invalid SOCKET filter".into()))?;
+        let source = SocketSource {
+            table: Arc::new(Mutex::new(SocketEvidenceTable::new(
+                4096,
+                Duration::from_secs(60),
+                Instant::now(),
+            ))),
+            running: Arc::new(AtomicBool::new(false)),
+        };
+        let diagnostics = Arc::new(Mutex::new(SocketDiagnostics::default()));
+        let worker_source = source.clone();
+        let worker_diagnostics = Arc::clone(&diagnostics);
+        let dir = dir.to_path_buf();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize, String>>(1);
+        let join = thread::Builder::new()
+            .name("zerogate-socket-evidence".into())
+            .spawn(move || {
+                let _cleanup = SocketCleanup(worker_source.clone());
+                let init = (|| -> Result<(VerifiedFiles, Api, Handle), String> {
+                    let files = verified_files(&dir).map_err(|e| e.to_string())?;
+                    let api = Api::load(&files).map_err(|e| e.to_string())?;
+                    // SOCKET is explicitly SNIFF | RECV_ONLY; no policy or send.
+                    let handle = unsafe { (api.open)(filter.as_ptr(), 3, 0, 0x1 | 0x4) };
+                    if handle == INVALID_HANDLE || handle.is_null() {
+                        return Err(error("WinDivertOpen(SOCKET)", error_code()).to_string());
+                    }
+                    for (param, value) in [(0, 4096), (1, 1000), (2, 4_194_304)] {
+                        if unsafe { (api.param)(handle, param, value) } == 0 {
+                            let failure = error("WinDivertSetParam(SOCKET)", error_code());
+                            unsafe {
+                                (api.close)(handle);
+                            }
+                            return Err(failure.to_string());
+                        }
+                    }
+                    Ok((files, api, handle))
+                })();
+                let (_files, api, handle) = match init {
+                    Ok(value) => value,
+                    Err(message) => {
+                        let _ = ready_tx.send(Err(message));
+                        return;
+                    }
+                };
+                worker_source.running.store(true, Ordering::Release);
+                if ready_tx.send(Ok(handle as usize)).is_err() {
+                    unsafe {
+                        (api.shutdown)(handle, 1);
+                        (api.close)(handle);
+                    }
+                    return;
+                }
+                loop {
+                    let mut address: Address = unsafe { zeroed() };
+                    if unsafe { (api.recv_sync)(handle, null_mut(), 0, null_mut(), &mut address) }
+                        == 0
+                    {
+                        let code = error_code();
+                        if code != ERROR_NO_DATA {
+                            if let Ok(mut stats) = worker_diagnostics.lock() {
+                                stats.receive_error = Some(code);
+                            }
+                        }
+                        break;
+                    }
+                    let Ok(mut stats) = worker_diagnostics.lock() else {
+                        break;
+                    };
+                    stats.received = stats.received.saturating_add(1);
+                    let Some((endpoint, _, pid, key)) = socket_connect_from_address(&address)
+                    else {
+                        stats.rejected_address = stats.rejected_address.saturating_add(1);
+                        continue;
+                    };
+                    if !config.matches_flow(key) {
+                        stats.outside_scope = stats.outside_scope.saturating_add(1);
+                        continue;
+                    }
+                    stats.connect = stats.connect.saturating_add(1);
+                    let identity = EventClock::capture()
+                        .map_err(|_| SnapshotFailure::Clock)
+                        .and_then(|clock| snapshot_process(pid, address.stamp, clock))
+                        .ok();
+                    if identity.is_none() {
+                        stats.snapshot_failed = stats.snapshot_failed.saturating_add(1);
+                    }
+                    let Ok(mut table) = worker_source.table.lock() else {
+                        break;
+                    };
+                    if !table.observe_connect(
+                        key,
+                        endpoint,
+                        address.stamp,
+                        identity,
+                        Instant::now(),
+                    ) {
+                        stats.record_rejected = stats.record_rejected.saturating_add(1);
+                    }
+                }
+                // Handle is closed by SocketMonitor; Native retains the DLL.
+            })
+            .map_err(|e| BackendError(format!("Cannot start SOCKET collector: {e}")))?;
+        let handle = match ready_rx.recv() {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(message)) => {
+                let _ = join.join();
+                return Err(BackendError(message));
+            }
+            Err(_) => {
+                let _ = join.join();
+                return Err(BackendError(
+                    "SOCKET collector stopped before startup".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            handle,
+            shutdown,
+            close,
+            join: Some(join),
+            source,
+            diagnostics,
+        })
+    }
+}
+
+impl Drop for SocketMonitor {
+    fn drop(&mut self) {
+        self.source.running.store(false, Ordering::Release);
+        unsafe {
+            (self.shutdown)(self.handle as Handle, 1);
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        unsafe {
+            (self.close)(self.handle as Handle);
+        }
+    }
 }
 
 struct FlowWorkerCleanup {
@@ -489,6 +695,7 @@ impl FlowMonitor {
         config: Config,
         shutdown: Shutdown,
         close: Close,
+        socket_source: Option<SocketSource>,
     ) -> Result<Self, BackendError> {
         let table = Arc::new(Mutex::new(ProcessFlowTable::new(
             4096,
@@ -603,6 +810,35 @@ impl FlowMonitor {
                                         None
                                     }
                                 };
+                                if let Some(source) = &socket_source {
+                                    if key.transport == PacketTransport::Tcp {
+                                        let comparison = source.compare(
+                                            key,
+                                            endpoint_id,
+                                            address.stamp,
+                                            identity.as_ref(),
+                                        );
+                                        let counter = match comparison {
+                                            Some(SocketComparison::Agree) => {
+                                                &mut stats.socket_agree
+                                            }
+                                            Some(SocketComparison::Conflict) => {
+                                                &mut stats.socket_conflict
+                                            }
+                                            Some(SocketComparison::Missing) => {
+                                                &mut stats.socket_missing
+                                            }
+                                            Some(SocketComparison::Unverified) => {
+                                                &mut stats.socket_unverified
+                                            }
+                                            Some(SocketComparison::LaterThanFlow) => {
+                                                &mut stats.socket_later_than_flow
+                                            }
+                                            None => &mut stats.socket_unavailable,
+                                        };
+                                        *counter = counter.saturating_add(1);
+                                    }
+                                }
                                 let failed = identity.is_none();
                                 let outcome = table.established_with_evidence(
                                     key,
@@ -762,11 +998,13 @@ struct Native {
     mode: RunMode,
     stopping: bool,
     flow_monitor: Option<FlowMonitor>,
+    socket_monitor: Option<SocketMonitor>,
 }
 impl Drop for Native {
     fn drop(&mut self) {
         // Stop and join the FLOW worker while both WinDivert DLL references are alive.
         self.flow_monitor.take();
+        self.socket_monitor.take();
         unsafe {
             (self.api.close)(self.handle);
         }
@@ -780,6 +1018,16 @@ impl Native {
         let api = Api::load(&files)?;
         // Start metadata collection before the NETWORK handle so new flows are not missed
         // merely because the packet receiver opened first.
+        let socket_monitor = if config.socket_evidence {
+            Some(SocketMonitor::start(
+                dir,
+                config.clone(),
+                api.shutdown,
+                api.close,
+            )?)
+        } else {
+            None
+        };
         let flow_monitor = if config.applications.is_empty() {
             None
         } else {
@@ -788,6 +1036,9 @@ impl Native {
                 config.clone(),
                 api.shutdown,
                 api.close,
+                socket_monitor
+                    .as_ref()
+                    .map(|monitor| monitor.source.clone()),
             )?)
         };
         let event = unsafe { CreateEventW(null(), 1, 0, null()) };
@@ -813,6 +1064,7 @@ impl Native {
             mode: config.mode,
             stopping: false,
             flow_monitor,
+            socket_monitor,
         };
         let mut major = 0;
         let mut minor = 0;
@@ -1012,6 +1264,11 @@ pub fn run(config: &Config, dir: &Path) -> Result<Stats, BackendError> {
         drop(monitor);
         stats.flow_diagnostics = diagnostics.lock().ok().map(|value| value.clone());
     }
+    if let Some(monitor) = native.socket_monitor.take() {
+        let diagnostics = Arc::clone(&monitor.diagnostics);
+        drop(monitor);
+        stats.socket_diagnostics = diagnostics.lock().ok().map(|value| value.clone());
+    }
     Ok(stats)
 }
 
@@ -1116,6 +1373,23 @@ mod process_flow_tests {
         address.flags = 2 | (1 << 8) | (1 << 17);
         address.details[56] = 1;
         assert!(flow_key_from_address(&address).is_none());
+    }
+
+    #[test]
+    fn socket_decoder_requires_tcp_outbound_connect() {
+        let mut address = flow_address();
+        assert!(socket_connect_from_address(&address).is_none());
+        address.flags = 3 | (4 << 8) | (1 << 17);
+        let (endpoint, parent, pid, key) = socket_connect_from_address(&address).unwrap();
+        assert_eq!((endpoint, parent, pid), (900, 700, 42));
+        assert_eq!(key.transport, PacketTransport::Tcp);
+        address.flags |= 1 << 18;
+        assert!(socket_connect_from_address(&address).is_none());
+        address.flags = 3 | (7 << 8) | (1 << 17);
+        assert!(socket_connect_from_address(&address).is_none());
+        address.flags = 3 | (4 << 8) | (1 << 17);
+        address.details[56] = 17;
+        assert!(socket_connect_from_address(&address).is_none());
     }
 
     #[test]

@@ -70,3 +70,7 @@ Manual alpha.8 retest deferred; alpha.9 contains its diagnostics. Repeat the exi
 ## Alpha.10 combined retest
 
 Repeat the controlled local IPv4/TCP two-process Observe and Passthrough tests; compare inserted_pid4, inserted_pid4_failed, lookup_pid4_only, lookup_pid4_mixed_verified, lookup_pid4_mixed_other and snapshot_path_query_first_error with prior counters. These are explanatory subsets, not new attribution successes. Verify 40 expected HTTP responses, forwarding counts, status and network after stop. A matching mixed-PID4 pattern is diagnostic reproduction, not scoped Passthrough acceptance. Do not bypass uncertainty based on numeric PID or same tuple.
+
+## Alpha.11 opt-in SOCKET evidence retest
+
+On the existing controlled local IPv4/TCP two-process profiles, add `socket_evidence = true` before `[[applications]]`. Validate and inspect `config plan` before loading the driver. Repeat Observe and direct Passthrough with identical HTTP requests, then compare `socket_diagnostics` and FLOW `socket_*` counters. Verify all response bodies, packet return count, status and network after stop. SOCKET CONNECT may lack a full tuple or arrive at the worker after FLOW; missing evidence does not establish a conflict. Check enabled/disabled behavior and startup failure explicitly. Keep FR-007 open: no new packet ownership decision is authorized by this feature.
