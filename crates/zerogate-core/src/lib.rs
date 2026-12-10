@@ -562,7 +562,9 @@ pub fn pump<B: PacketBackend>(
                             }
                             if !application_scope.is_empty() {
                                 match backend.process_identity(info.flow) {
-                                    Some(identity) if application_matches(&application_scope, &identity) => {
+                                    Some(identity)
+                                        if application_matches(&application_scope, &identity) =>
+                                    {
                                         stats.app_scope_matched =
                                             stats.app_scope_matched.saturating_add(1);
                                     }
@@ -702,8 +704,14 @@ mod tests {
         c.applications.push(ApplicationTarget {
             executable: r"C:\Apps\First.exe".into(),
         });
-        let text = toml::to_string(&c).unwrap();
-        let mut loaded: Config = toml::from_str(&text).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "zerogate-allowlist-regression-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, toml::to_string(&c).unwrap()).unwrap();
+        let loaded = Config::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        let mut loaded = loaded.unwrap();
         assert!(loaded.matches_application(&first));
         loaded.applications[0].executable = r"C:\Apps\Second.exe".into();
         assert!(!loaded.matches_application(&first));
