@@ -331,6 +331,11 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             } else {
                 None
             };
+            let process_socket_filter = if c.socket_evidence {
+                Some(c.socket_filter().map_err(|e| CliError::new(3, e))?)
+            } else {
+                None
+            };
             let application_targets = c
                 .applications
                 .iter()
@@ -340,8 +345,11 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let live_allowed = strategy.as_ref().is_none_or(|s| s.live_allowed());
             emit(
                 o.json,
-                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"process_scope_enabled":process_scope_enabled,"process_flow_filter":process_flow_filter,"application_targets":application_targets,"unknown_process_policy":"direct","driver_loaded":false}),
+                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"process_scope_enabled":process_scope_enabled,"process_flow_filter":process_flow_filter,"socket_evidence":c.socket_evidence,"process_socket_filter":process_socket_filter,"application_targets":application_targets,"unknown_process_policy":"direct","driver_loaded":false}),
                 || {
+                    if let Some(filter) = &process_socket_filter {
+                        println!("SOCKET evidence (diagnostic only): {filter}");
+                    }
                     println!("План (без загрузки драйвера): {:?}, целей: {}\nФильтр пакетов: {filter}\nApp scope: {}; FLOW filter: {}\nОперация: {operation}; живой режим разрешён схемой: {live_allowed}",c.mode,targets.len(),if process_scope_enabled{"включён"}else{"выключен"},process_flow_filter.as_deref().unwrap_or("не требуется"));
                 },
             );

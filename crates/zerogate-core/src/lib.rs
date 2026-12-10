@@ -116,6 +116,9 @@ pub struct Config {
     /// Диагностика начального TCP-префикса в оперативной памяти.
     #[serde(default)]
     pub tcp_reassembly: bool,
+    /// Opt-in read-only TCP SOCKET evidence; never changes attribution.
+    #[serde(default)]
+    pub socket_evidence: bool,
     /// Пустой список сохраняет прежний режим без app-фильтра.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applications: Vec<ApplicationTarget>,
@@ -139,6 +142,7 @@ impl Config {
             flow_timeout_seconds: 60,
             additional_targets: Vec::new(),
             tcp_reassembly: false,
+            socket_evidence: false,
             applications: Vec::new(),
         }
     }
@@ -169,6 +173,11 @@ impl Config {
             return Err("Не более 32 приложений в allowlist".into());
         }
         self.compile_application_scope()?;
+        if self.socket_evidence
+            && (self.applications.is_empty() || !self.targets().any(|t| t.transport == Transport::Tcp))
+        {
+            return Err("socket_evidence requires an application scope and a TCP target".into());
+        }
         let mut seen = HashSet::new();
         for target in self.targets() {
             target.validate()?;
@@ -238,6 +247,22 @@ impl Config {
             .collect::<Vec<_>>()
             .join(" or ");
         Ok(format!("({clauses})"))
+    }
+
+    /// Metadata-only CONNECT filter, only for explicitly enabled TCP evidence.
+    pub fn socket_filter(&self) -> Result<String, String> {
+        self.validate()?;
+        if !self.socket_evidence {
+            return Err("socket_evidence is disabled".into());
+        }
+        let mut ports = self.targets()
+            .filter(|target| target.transport == Transport::Tcp)
+            .map(|target| target.port)
+            .collect::<Vec<_>>();
+        ports.sort_unstable();
+        ports.dedup();
+        let clauses = ports.iter().map(|port| format!("remotePort == {port}")).collect::<Vec<_>>().join(" or ");
+        Ok(format!("event == CONNECT and outbound and !loopback and protocol == 6 and ({clauses})"))
     }
 
     /// Каждая цель — неделимая тройка IP, порт и транспорт.
@@ -455,6 +480,23 @@ pub struct FlowDiagnostics {
     pub table_rejected: u64,
     pub delete_miss: u64,
     pub receive_error: Option<u32>,
+    pub socket_agree: u64,
+    pub socket_conflict: u64,
+    pub socket_missing: u64,
+    pub socket_unverified: u64,
+    pub socket_later_than_flow: u64,
+    pub socket_unavailable: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SocketDiagnostics {
+    pub received: u64,
+    pub rejected_address: u64,
+    pub outside_scope: u64,
+    pub connect: u64,
+    pub snapshot_failed: u64,
+    pub record_rejected: u64,
+    pub receive_error: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -472,6 +514,7 @@ pub struct Stats {
     pub app_scope_excluded: u64,
     pub app_scope_unknown: u64,
     pub flow_diagnostics: Option<FlowDiagnostics>,
+    pub socket_diagnostics: Option<SocketDiagnostics>,
     pub protocols: ProtocolStats,
     pub stop_reason: StopReason,
     pub drain_packets: u64,
@@ -789,6 +832,26 @@ mod tests {
         let c = config(RunMode::Observe);
         assert_eq!(c.filter().unwrap(),"outbound and !loopback and !impostor and ip and tcp and ip.DstAddr == 192.0.2.1 and tcp.DstPort == 443");
     }
+    #[test]
+    fn socket_evidence_is_opt_in_and_requires_tcp_application_scope() {
+        let mut c = config(RunMode::Observe);
+        assert!(!c.socket_evidence);
+        assert!(c.socket_filter().is_err());
+        c.socket_evidence = true;
+        assert!(c.validate().is_err());
+        c.applications.push(ApplicationTarget {
+            executable: r"C:\Apps\One.exe".into(),
+        });
+        c.transport = Transport::Tcp;
+        assert!(c.validate().is_ok());
+        assert_eq!(
+            c.socket_filter().unwrap(),
+            format!("event == CONNECT and outbound and !loopback and protocol == 6 and (remotePort == {})", c.port)
+        );
+        c.transport = Transport::Udp;
+        assert!(c.validate().is_err());
+    }
+
     #[test]
     fn flow_filter_is_limited_to_selected_remote_ports_and_protocols() {
         let mut c = config(RunMode::Observe);
