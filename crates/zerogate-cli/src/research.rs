@@ -107,7 +107,16 @@ fn validate(run: &Run, mode: &str) -> Result<Value, String> {
         ],
     )?;
     let samples = number(independent, "samples")?;
-    let coverage_total = sum(flow, &["independent_known", "independent_missing", "independent_unverified", "independent_conflict", "independent_unavailable"])?;
+    let coverage_total = sum(
+        flow,
+        &[
+            "independent_known",
+            "independent_missing",
+            "independent_unverified",
+            "independent_conflict",
+            "independent_unavailable",
+        ],
+    )?;
     let known = number(flow, "independent_known")?;
     let successful = number(independent, "successful_samples")?;
     let nonempty = number(independent, "nonempty_samples")?;

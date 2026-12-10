@@ -225,7 +225,10 @@ impl IpHelperMonitor {
                             None
                         }
                     };
-                    let elapsed = collection_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    let elapsed = collection_started
+                        .elapsed()
+                        .as_micros()
+                        .min(u64::MAX as u128) as u64;
                     stats.collection_total_us = stats.collection_total_us.saturating_add(elapsed);
                     stats.collection_max_us = stats.collection_max_us.max(elapsed);
                     let Ok(mut slot) = worker_source.0.lock() else {
@@ -244,7 +247,8 @@ impl IpHelperMonitor {
                 if let Ok(mut slot) = worker_source.0.lock() {
                     *slot = None;
                 }
-                stats.sampler_elapsed_ms = worker_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                stats.sampler_elapsed_ms =
+                    worker_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 stats
             })
             .map_err(|e| BackendError(format!("Cannot start IP Helper sampler: {e}")))?;

@@ -190,12 +190,21 @@ mod tests {
         let ttl = Duration::from_millis(250);
         assert!(sample.is_empty());
         assert!(sample.is_fresh(now, ttl));
-        assert_eq!(sample.lookup(key(), now, ttl), IndependentObservation::Missing);
+        assert_eq!(
+            sample.lookup(key(), now, ttl),
+            IndependentObservation::Missing
+        );
         assert!(sample.insert(key(), None));
         assert!(!sample.is_empty());
-        assert_eq!(sample.lookup(key(), now, ttl), IndependentObservation::Unverified);
+        assert_eq!(
+            sample.lookup(key(), now, ttl),
+            IndependentObservation::Unverified
+        );
         assert!(!sample.is_fresh(now + ttl, ttl));
-        assert_eq!(sample.lookup(key(), now + ttl, ttl), IndependentObservation::Unavailable);
+        assert_eq!(
+            sample.lookup(key(), now + ttl, ttl),
+            IndependentObservation::Unavailable
+        );
     }
 
     #[test]
