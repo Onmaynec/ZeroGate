@@ -66,3 +66,7 @@ Alpha.6 scoped Observe: 200 parsed, 80 matched, 80 excluded, 40 unknown, 40 esta
 ## Alpha.9 combined retest
 
 Manual alpha.8 retest deferred; alpha.9 contains its diagnostics. Repeat the existing alpha.7 local Observe/Passthrough two-process scenario on alpha.9, preserving both full JSON reports and verifying all HTTP responses. Check snapshot_path subcategories, PID4 and parent-relation aggregates, lookup_invalid_endpoint and old counters. Long-running flows without new observation can become unknown after the 60 s absolute group TTL by design. Do not claim successful scoped Passthrough attribution unless matched/excluded are demonstrated and all returned traffic is intact.
+
+## Alpha.10 combined retest
+
+Repeat the controlled local IPv4/TCP two-process Observe and Passthrough tests; compare inserted_pid4, inserted_pid4_failed, lookup_pid4_only, lookup_pid4_mixed_verified, lookup_pid4_mixed_other and snapshot_path_query_first_error with prior counters. These are explanatory subsets, not new attribution successes. Verify 40 expected HTTP responses, forwarding counts, status and network after stop. A matching mixed-PID4 pattern is diagnostic reproduction, not scoped Passthrough acceptance. Do not bypass uncertainty based on numeric PID or same tuple.

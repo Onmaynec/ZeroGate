@@ -98,6 +98,7 @@ pub fn normalize_executable_path(value: &str) -> Result<String, String> {
 struct EndpointOwner {
     identity: Option<ProcessIdentity>,
     parent_id: Option<u64>,
+    unresolved_pid4: bool,
 }
 
 #[derive(Debug)]
@@ -127,6 +128,15 @@ pub enum ParentRelation {
     ObservedChild,
     SharedParent,
     Unobserved,
+}
+
+/// Diagnostic observation only; never authorizes an application identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemEvidence {
+    None,
+    OnlyUnresolvedPid4,
+    MixedWithVerified,
+    MixedOther,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,7 +268,20 @@ impl ProcessFlowTable {
         identity: Option<ProcessIdentity>,
         now: Instant,
     ) -> EstablishOutcome {
+        self.established_with_evidence(key, endpoint_id, parent_id, identity, false, now)
+    }
+
+    pub fn established_with_evidence(
+        &mut self,
+        key: FlowKey,
+        endpoint_id: u64,
+        parent_id: u64,
+        identity: Option<ProcessIdentity>,
+        unresolved_pid4: bool,
+        now: Instant,
+    ) -> EstablishOutcome {
         self.cleanup_if_due(now);
+        let unresolved_pid4 = unresolved_pid4 && identity.is_none();
         let parent_id = (parent_id != 0 && parent_id != endpoint_id).then_some(parent_id);
         // Never revive an expired group's owners on a new establishment.
         if self
@@ -288,12 +311,13 @@ impl ProcessFlowTable {
             if owner.parent_id != parent_id {
                 owner.parent_id = None;
             }
-            if owner.identity == identity {
+            if owner.identity == identity && owner.unresolved_pid4 == unresolved_pid4 {
                 return EstablishOutcome::Duplicate;
             }
             // The same endpoint was observed with inconsistent evidence. Do not
             // let a later event overwrite the conflict until its deletion/expiry.
             owner.identity = None;
+            owner.unresolved_pid4 = false;
             return EstablishOutcome::Conflict;
         }
         if group.owners.len() >= self.max_endpoints_per_tuple {
@@ -310,6 +334,7 @@ impl ProcessFlowTable {
             EndpointOwner {
                 identity,
                 parent_id,
+                unresolved_pid4,
             },
         );
         outcome
@@ -345,6 +370,41 @@ impl ProcessFlowTable {
     }
 
     pub fn lookup_detail(&mut self, key: FlowKey, now: Instant) -> FlowLookup {
+        self.lookup_with_evidence(key, now).0
+    }
+
+    pub fn lookup_with_evidence(
+        &mut self,
+        key: FlowKey,
+        now: Instant,
+    ) -> (FlowLookup, SystemEvidence) {
+        let result = self.lookup_inner(key, now);
+        let evidence = match &result {
+            FlowLookup::UnknownOwner | FlowLookup::Ambiguous => self
+                .entries
+                .get(&key)
+                .map_or(SystemEvidence::None, |group| {
+                    let system = group.owners.values().filter(|owner| owner.unresolved_pid4).count();
+                    if system == 0 {
+                        return SystemEvidence::None;
+                    }
+                    if system == group.owners.len() {
+                        return SystemEvidence::OnlyUnresolvedPid4;
+                    }
+                    let mut other = group.owners.values().filter(|owner| !owner.unresolved_pid4);
+                    match other.next().and_then(|owner| owner.identity.as_ref()) {
+                        Some(identity) if other.all(|owner| owner.identity.as_ref() == Some(identity)) => {
+                            SystemEvidence::MixedWithVerified
+                        }
+                        _ => SystemEvidence::MixedOther,
+                    }
+                }),
+            _ => SystemEvidence::None,
+        };
+        (result, evidence)
+    }
+
+    fn lookup_inner(&mut self, key: FlowKey, now: Instant) -> FlowLookup {
         self.cleanup_if_due(now);
         let Some(group) = self.entries.get_mut(&key) else {
             return FlowLookup::Missing;
@@ -675,6 +735,71 @@ mod tests {
         assert!(!table.established(key(), 0, None, now));
         assert!(table.established(key(), 1, Some(identity(10, 100, r"C:\a.exe")), now));
         assert_eq!(table.lookup_detail(key(), now), FlowLookup::InvalidEndpoint);
+    }
+
+    #[test]
+    fn pid4_first_then_verified_owner_remains_unknown() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
+        let owner = identity(10, 100, r"C:\Apps\one.exe");
+        assert_eq!(
+            table.established_with_evidence(key(), 1, 0, None, true, now),
+            EstablishOutcome::Inserted
+        );
+        assert_eq!(
+            table.lookup_with_evidence(key(), now),
+            (FlowLookup::UnknownOwner, SystemEvidence::OnlyUnresolvedPid4)
+        );
+        assert_eq!(
+            table.established_with_evidence(key(), 2, 99, Some(owner), false, now),
+            EstablishOutcome::AdditionalEndpoint
+        );
+        assert_eq!(
+            table.lookup_with_evidence(key(), now),
+            (FlowLookup::Ambiguous, SystemEvidence::MixedWithVerified)
+        );
+        assert!(table.deleted(key(), 2, now));
+        assert_eq!(
+            table.lookup_with_evidence(key(), now),
+            (FlowLookup::UnknownOwner, SystemEvidence::OnlyUnresolvedPid4)
+        );
+    }
+
+    #[test]
+    fn system_evidence_does_not_hide_other_conflicting_owners() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
+        assert_eq!(
+            table.established_with_evidence(key(), 1, 0, None, true, now),
+            EstablishOutcome::Inserted
+        );
+        assert!(table.established(key(), 2, Some(identity(10, 100, r"C:\a.exe")), now));
+        assert!(table.established(key(), 3, Some(identity(11, 100, r"C:\b.exe")), now));
+        assert_eq!(
+            table.lookup_with_evidence(key(), now),
+            (FlowLookup::Ambiguous, SystemEvidence::MixedOther)
+        );
+        assert!(table.deleted(key(), 3, now));
+        assert!(table.established(key(), 4, None, now));
+        assert_eq!(
+            table.lookup_with_evidence(key(), now),
+            (FlowLookup::Ambiguous, SystemEvidence::MixedOther)
+        );
+    }
+
+    #[test]
+    fn conflicting_pid4_evidence_loses_diagnostic_label() {
+        let now = Instant::now();
+        let mut table = ProcessFlowTable::new(8, Duration::from_secs(60), now);
+        table.established_with_evidence(key(), 1, 0, None, true, now);
+        assert_eq!(
+            table.established_detail(key(), 1, None, now),
+            EstablishOutcome::Conflict
+        );
+        assert_eq!(
+            table.lookup_with_evidence(key(), now),
+            (FlowLookup::UnknownOwner, SystemEvidence::None)
+        );
     }
 
     #[test]
