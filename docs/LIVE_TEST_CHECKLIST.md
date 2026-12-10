@@ -74,3 +74,7 @@ Repeat the controlled local IPv4/TCP two-process Observe and Passthrough tests; 
 ## Alpha.11 opt-in SOCKET evidence retest
 
 On the existing controlled local IPv4/TCP two-process profiles, add `socket_evidence = true` before `[[applications]]`. Validate and inspect `config plan` before loading the driver. Repeat Observe and direct Passthrough with identical HTTP requests, then compare `socket_diagnostics` and FLOW `socket_*` counters. Verify all response bodies, packet return count, status and network after stop. SOCKET CONNECT may lack a full tuple or arrive at the worker after FLOW; missing evidence does not establish a conflict. Check enabled/disabled behavior and startup failure explicitly. Keep FR-007 open: no new packet ownership decision is authorized by this feature.
+
+## Alpha.12 independent evidence
+
+Use controlled local IPv4/TCP profiles with `socket_evidence = true` and `independent_evidence = true` before application blocks. Compare baseline Observe and direct Passthrough with identical request counts, response body checks and timed stops. Independent sample diagnostics and evidence verdicts are separate from legacy matched/excluded/unknown. Short connections may be missed; no proof of per-packet ownership or artifact causality. Run optional ETW lab only in isolated authorized environment per [research protocol](architecture/INDEPENDENT_EVIDENCE.md). No live Drop experiment in this release.

@@ -345,8 +345,11 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let live_allowed = strategy.as_ref().is_none_or(|s| s.live_allowed());
             emit(
                 o.json,
-                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"process_scope_enabled":process_scope_enabled,"process_flow_filter":process_flow_filter,"socket_evidence":c.socket_evidence,"process_socket_filter":process_socket_filter,"application_targets":application_targets,"unknown_process_policy":"direct","driver_loaded":false}),
+                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"process_scope_enabled":process_scope_enabled,"process_flow_filter":process_flow_filter,"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence,"independent_source":if c.independent_evidence {Some("ip_helper_ipv4_tcp_snapshot")} else {None},"process_socket_filter":process_socket_filter,"application_targets":application_targets,"unknown_process_policy":"direct","driver_loaded":false}),
                 || {
+                    if c.independent_evidence {
+                        println!("Independent evidence: IP Helper IPv4 TCP (diagnostic only)");
+                    }
                     if let Some(filter) = &process_socket_filter {
                         println!("SOCKET evidence (diagnostic only): {filter}");
                     }

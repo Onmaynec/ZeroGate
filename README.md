@@ -6,7 +6,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Статус-alpha-orange)
-![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.11-blue)
+![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.12-blue)
 
 ZeroGate — открытый проект на Rust для локальной избирательной обработки сетевого трафика. Основной сценарий — прямое подключение без обязательной VPN-подписки. Альтернативные маршруты через доверенные прокси являются дополнительной функцией.
 
@@ -51,6 +51,8 @@ ZeroGate — открытый проект на Rust для локальной �
 | v1.0.0 | Stable Release |
 
 ## Текущее состояние
+
+**v0.3.0-alpha.12 — Independent Attribution & Evidence Architecture**: opt-in `independent_evidence = true` запускает отдельный IP Helper IPv4/TCP sampler. Новый resolver диагностически сравнивает независимые наблюдения и FLOW, в том числе кандидата при смешанном PID4. Не разрешает обработку по предположению, не изменяет forwarding и app scope policy. ETW schema research и причинный протокол — отдельная лаборатория; live ETW attribution пока не реализована.
 
 **v0.3.0-alpha.11 — Socket Evidence & Attribution Architecture**: opt-in `socket_evidence = true` в TCP-профиле с app scope запускает отдельный read-only SOCKET CONNECT collector. Сопоставляются exact tuple, Endpoint ID, время и полная проверенная identity с FLOW; результаты диагностические, без изменения packet attribution или direct forwarding. По умолчанию выключено. Физическая приёмка необходима.
 
