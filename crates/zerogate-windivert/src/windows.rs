@@ -18,7 +18,7 @@ use zerogate_core::{pump, Config, FlowDiagnostics, RunMode, Stats};
 use zerogate_packet::{FlowKey, Transport as PacketTransport};
 use zerogate_platform::{
     normalize_executable_path, BackendError, EstablishOutcome, FlowLookup, PacketBackend,
-    ParentRelation, ProcessFlowTable, ProcessIdentity, Received,
+    ParentRelation, ProcessFlowTable, ProcessIdentity, Received, SystemEvidence,
 };
 
 type Handle = *mut c_void;
@@ -312,6 +312,11 @@ fn record_snapshot_failure(stats: &mut FlowDiagnostics, reason: SnapshotFailure)
         SnapshotFailure::Creation => &mut stats.snapshot_creation_invalid,
         SnapshotFailure::PathQuery(code) => {
             stats.snapshot_path_failed = stats.snapshot_path_failed.saturating_add(1);
+            match stats.snapshot_path_query_first_error {
+                None => stats.snapshot_path_query_first_error = Some(code),
+                Some(first) if first != code => stats.snapshot_path_query_multiple_errors = true,
+                Some(_) => {}
+            }
             if code == 5 {
                 stats.snapshot_path_query_access_denied =
                     stats.snapshot_path_query_access_denied.saturating_add(1);
@@ -599,15 +604,26 @@ impl FlowMonitor {
                                     }
                                 };
                                 let failed = identity.is_none();
-                                let outcome = table.established_with_parent(
+                                let outcome = table.established_with_evidence(
                                     key,
                                     endpoint_id,
                                     parent_id,
                                     identity,
+                                    pid == 4 && failed,
                                     now,
                                 );
                                 let counter = match outcome {
-                                    EstablishOutcome::Inserted => continue,
+                                    EstablishOutcome::Inserted => {
+                                        if pid == 4 {
+                                            stats.inserted_pid4 =
+                                                stats.inserted_pid4.saturating_add(1);
+                                            if failed {
+                                                stats.inserted_pid4_failed =
+                                                    stats.inserted_pid4_failed.saturating_add(1);
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     EstablishOutcome::AdditionalEndpoint => {
                                         if failed {
                                             stats.additional_snapshot_failed =
@@ -682,26 +698,39 @@ impl FlowMonitor {
             self.table.lock().ok().and_then(|mut table| {
                 self.running
                     .load(Ordering::Acquire)
-                    .then(|| table.lookup_detail(key, Instant::now()))
+                    .then(|| table.lookup_with_evidence(key, Instant::now()))
             })
         } else {
             None
         };
         let result = result.filter(|_| self.running.load(Ordering::Acquire));
         if let Ok(mut stats) = self.diagnostics.lock() {
+            if let Some((_, evidence)) = &result {
+                let counter = match evidence {
+                    SystemEvidence::OnlyUnresolvedPid4 => Some(&mut stats.lookup_pid4_only),
+                    SystemEvidence::MixedWithVerified => {
+                        Some(&mut stats.lookup_pid4_mixed_verified)
+                    }
+                    SystemEvidence::MixedOther => Some(&mut stats.lookup_pid4_mixed_other),
+                    SystemEvidence::None => None,
+                };
+                if let Some(counter) = counter {
+                    *counter = counter.saturating_add(1);
+                }
+            }
             let counter = match &result {
-                Some(FlowLookup::Known(_)) => &mut stats.lookup_known,
-                Some(FlowLookup::Missing) => &mut stats.lookup_missing,
-                Some(FlowLookup::UnknownOwner) => &mut stats.lookup_unknown_owner,
-                Some(FlowLookup::Ambiguous) => &mut stats.lookup_ambiguous,
-                Some(FlowLookup::Overflow) => &mut stats.lookup_overflow,
-                Some(FlowLookup::InvalidEndpoint) => &mut stats.lookup_invalid_endpoint,
+                Some((FlowLookup::Known(_), _)) => &mut stats.lookup_known,
+                Some((FlowLookup::Missing, _)) => &mut stats.lookup_missing,
+                Some((FlowLookup::UnknownOwner, _)) => &mut stats.lookup_unknown_owner,
+                Some((FlowLookup::Ambiguous, _)) => &mut stats.lookup_ambiguous,
+                Some((FlowLookup::Overflow, _)) => &mut stats.lookup_overflow,
+                Some((FlowLookup::InvalidEndpoint, _)) => &mut stats.lookup_invalid_endpoint,
                 None => &mut stats.lookup_unavailable,
             };
             *counter = counter.saturating_add(1);
         }
         match result {
-            Some(FlowLookup::Known(identity)) => Some(identity),
+            Some((FlowLookup::Known(identity), _)) => Some(identity),
             _ => None,
         }
     }
@@ -1140,6 +1169,8 @@ mod process_flow_tests {
         assert_eq!(stats.snapshot_path_query_failed, 2);
         assert_eq!(stats.snapshot_path_query_access_denied, 1);
         assert_eq!(stats.snapshot_path_query_other_error, 1);
+        assert_eq!(stats.snapshot_path_query_first_error, Some(5));
+        assert!(stats.snapshot_path_query_multiple_errors);
         assert_eq!(stats.snapshot_pid_zero, 1);
         assert_eq!(stats.snapshot_creation_invalid, 1);
     }
