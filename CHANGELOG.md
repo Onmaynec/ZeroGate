@@ -1,5 +1,12 @@
 # История изменений
 
+## [0.3.0-alpha.13] — Evidence Coverage & ETW Research
+
+- Пять взаимоисключающих категорий покрытия IP Helper на lookup, empty/nonempty/expired samples, время сбора и фактическое время worker. Просроченный снимок не публикуется.
+- Research compare проверяет partition coverage и sample counters и вычисляет independent known fraction, mean/max collection time.
+- Локальный HTTP fixture с задержкой ответа и ограниченным private IPv4 bind; PowerShell клиент проверяет тело от curl и HttpWebRequest. CI проверяет синтаксис скриптов; физическая проверка обязательна.
+- ETW manifest inventory без запуска трассировки: event ID/version/opcode и типы полей. Не декодирует владельцев; loss/clock validation и причинное происхождение PID4 остаются открытыми. Политика обработки неизменна.
+
 ## [0.3.0-alpha.12] — Independent Attribution & Evidence Architecture
 
 - Независимый opt-in IP Helper sampler через GetExtendedTcpTable: только IPv4 TCP ESTABLISHED с exact scope, bounded 4 MiB API buffer, максимум 4096 scoped rows, свежий снимок с TTL 250 ms; ошибки не заменяются старым снимком. Worker не использует WinDivert и не блокирует пакетный цикл на сборе.

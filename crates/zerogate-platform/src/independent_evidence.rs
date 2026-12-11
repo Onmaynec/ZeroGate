@@ -117,8 +117,16 @@ impl IndependentSnapshot {
         true
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn is_fresh(&self, now: Instant, max_age: Duration) -> bool {
+        self.complete && now.saturating_duration_since(self.observed_at) < max_age
+    }
+
     pub fn lookup(&self, key: FlowKey, now: Instant, max_age: Duration) -> IndependentObservation {
-        if !self.complete || now.saturating_duration_since(self.observed_at) >= max_age {
+        if !self.is_fresh(now, max_age) {
             return IndependentObservation::Unavailable;
         }
         self.rows
@@ -173,6 +181,30 @@ mod tests {
             EvidenceVerdict::UnresolvedConflict
         );
         assert_eq!(flow, FlowLookup::Ambiguous);
+    }
+
+    #[test]
+    fn empty_and_expired_samples_are_distinct() {
+        let now = Instant::now();
+        let mut sample = IndependentSnapshot::new(now, 2);
+        let ttl = Duration::from_millis(250);
+        assert!(sample.is_empty());
+        assert!(sample.is_fresh(now, ttl));
+        assert_eq!(
+            sample.lookup(key(), now, ttl),
+            IndependentObservation::Missing
+        );
+        assert!(sample.insert(key(), None));
+        assert!(!sample.is_empty());
+        assert_eq!(
+            sample.lookup(key(), now, ttl),
+            IndependentObservation::Unverified
+        );
+        assert!(!sample.is_fresh(now + ttl, ttl));
+        assert_eq!(
+            sample.lookup(key(), now + ttl, ttl),
+            IndependentObservation::Unavailable
+        );
     }
 
     #[test]

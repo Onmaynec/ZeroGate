@@ -80,3 +80,7 @@ On the existing controlled local IPv4/TCP two-process profiles, add `socket_evid
 Use controlled local IPv4/TCP profiles with `socket_evidence = true` and `independent_evidence = true` before application blocks. Compare baseline Observe and direct Passthrough with identical request counts, response body checks and timed stops. Independent sample diagnostics and evidence verdicts are separate from legacy matched/excluded/unknown. Short connections may be missed; no proof of per-packet ownership or artifact causality. Run optional ETW lab only in isolated authorized environment per [research protocol](architecture/INDEPENDENT_EVIDENCE.md). No live Drop experiment in this release.
 
 Save stdout-only reports and use `research compare --observe-report observe.json --passthrough-report passthrough.json --json` for offline comparison. Verify actual response bodies separately.
+
+## Alpha.13 long-lived evidence coverage
+
+Use the controlled hold fixture and client in docs/architecture/INDEPENDENT_EVIDENCE.md, then repeat original short HTTP workload separately. Save client success report and both engine JSON reports. Compare independent_known_fraction and collection timing; coverage is per packet lookup, not unique connections. Run ETW manifest inventory separately; it starts no trace. Do not share raw ETL. No attribution acceptance until independently validated packet ownership.

@@ -1,6 +1,8 @@
 # Opt-in local ETW schema research. No attribution and no upload.
 [CmdletBinding(DefaultParameterSetName='Existing')]
 param(
+    [Parameter(Mandatory=$true, ParameterSetName='Manifest')]
+    [switch]$Manifest,
     [Parameter(Mandatory=$true, ParameterSetName='Existing')]
     [string]$EtlPath,
     [Parameter(Mandatory=$true, ParameterSetName='Collect')]
@@ -13,6 +15,25 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $provider = 'Microsoft-Windows-Kernel-Network'
+if ($PSCmdlet.ParameterSetName -eq 'Manifest') {
+    if (-not $Manifest) { throw 'Manifest switch required.' }
+    $metadata = Get-WinEvent -ListProvider $provider
+    try {
+        $schemas = @($metadata.Events | Select-Object -First 513 | ForEach-Object {
+            $entry = $_
+            $fields = @()
+            if ($entry.Template) {
+                [xml]$template = $entry.Template
+                $fields = @($template.SelectNodes("//*[local-name()='data']") | ForEach-Object {
+                    [ordered]@{ name=$_.GetAttribute('name'); input_type=$_.GetAttribute('inType'); output_type=$_.GetAttribute('outType') }
+                })
+            }
+            [ordered]@{ id=$entry.Id; version=$entry.Version; opcode=if ($entry.Opcode) {$entry.Opcode.Value} else {$null}; fields=$fields }
+        })
+        [ordered]@{ schema_version=1; provider=$provider; mode='manifest'; capture_started=$false; attribution_tested=$false; loss_verified=$false; schemas=@($schemas | Select-Object -First 512); truncated=($schemas.Count -gt 512) } | ConvertTo-Json -Depth 8
+    } finally { $metadata.Dispose() }
+    return
+}
 $session = $null
 $directory = $null
 $started = $false
@@ -63,7 +84,7 @@ try {
         }
     }
     [ordered]@{
-        schema_version=1; provider=$provider; examined=[Math]::Min($examined,100000);
+        schema_version=1; provider=$provider; mode='trace_schema'; examined=[Math]::Min($examined,100000);
         provider_events=$selected; truncated=($examined -gt 100000); events_lost=$null;
         loss_verified=$false; attribution_tested=$false; schemas=@($counts.Values | Sort-Object id,version,opcode)
     } | ConvertTo-Json -Depth 6
