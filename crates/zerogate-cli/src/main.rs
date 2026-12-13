@@ -1,6 +1,7 @@
 //! Командный интерфейс ZeroGate. Сообщения stderr, результат stdout.
 #![forbid(unsafe_code)]
 mod connectivity;
+mod etw_research;
 mod research;
 
 use serde_json::{json, Value};
@@ -22,6 +23,7 @@ const HELP: &str = r#"ZeroGate — Advanced Connectivity Diagnostics (alpha)
   zerogate lab run --strategy ФАЙЛ [--scenario СЦЕНАРИЙ] [--json]
   zerogate lab compare --suite ФАЙЛ [--json]
   zerogate research compare --observe-report ФАЙЛ --passthrough-report ФАЙЛ [--json]
+  zerogate research etw-compare --manifest-report ФАЙЛ --trace-report ФАЙЛ [--json]
   Сценарии: tcp4, tcp6, tls4, tls6, tls4_records, tls6_records
   zerogate run --target IP --port ПОРТ [--transport tcp|udp]
                [--mode observe|passthrough] [--seconds 1..3600]
@@ -385,6 +387,24 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 }
             });
             Ok(if report.passed { 0 } else { 10 })
+        }
+        "research" if args.get(1).map(String::as_str) == Some("etw-compare") => {
+            let o = Options::parse(&args[2..], &["--manifest-report", "--trace-report"])?;
+            let report = etw_research::compare(
+                &PathBuf::from(o.required("--manifest-report")?),
+                &PathBuf::from(o.required("--trace-report")?),
+            )
+            .map_err(|e| CliError::new(3, e))?;
+            println!(
+                "{}",
+                if o.json {
+                    report.to_string()
+                } else {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| CliError::new(3, e.to_string()))?
+                }
+            );
+            Ok(0)
         }
         "research" if args.get(1).map(String::as_str) == Some("compare") => {
             let o = Options::parse(&args[2..], &["--observe-report", "--passthrough-report"])?;

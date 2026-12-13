@@ -6,7 +6,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Статус-alpha-orange)
-![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.13-blue)
+![Version](https://img.shields.io/badge/Версия-0.3.0--alpha.14-blue)
 
 ZeroGate — открытый проект на Rust для локальной избирательной обработки сетевого трафика. Основной сценарий — прямое подключение без обязательной VPN-подписки. Альтернативные маршруты через доверенные прокси являются дополнительной функцией.
 
@@ -52,6 +52,8 @@ ZeroGate — открытый проект на Rust для локальной �
 | v1.0.0 | Stable Release |
 
 ## Текущее состояние
+
+**v0.3.0-alpha.14 — ETW Schema Validation & Evidence Readiness**: offline ETW manifest/trace schema comparison with version/opcode/ordered field checks, aggregate timestamp diagnostics and independent sampler unavailable-reason partition. No packet ownership decision changes. Alpha.13 physical tests deferred; combined retest required.
 
 **v0.3.0-alpha.13 — Evidence Coverage & ETW Research**: измерение покрытия IP Helper, длительности снимков, пустых и просроченных снимков; локальный HTTP fixture с удержанием TCP и проверкой ответа двух приложений; ETW manifest inventory без запуска трассировки. Атрибуция и forwarding не меняются.
 

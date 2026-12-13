@@ -162,20 +162,50 @@ fn collect(
 }
 
 #[derive(Clone)]
-pub(super) struct IpHelperSource(Arc<Mutex<Option<IndependentSnapshot>>>);
+pub(super) struct IpHelperSource(Arc<Mutex<SampleState>>);
+
+enum SampleState {
+    NotReady,
+    Ready(IndependentSnapshot),
+    Failed,
+    Expired,
+    Stopped,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum UnavailableReason {
+    NotReady,
+    Failed,
+    Expired,
+    Busy,
+    WorkerUnavailable,
+}
 
 impl IpHelperSource {
-    pub(super) fn lookup(&self, key: FlowKey) -> IndependentObservation {
-        // Never wait on an independent collector from the packet processing path.
-        self.0
-            .try_lock()
-            .ok()
-            .and_then(|sample| {
-                sample
-                    .as_ref()
-                    .map(|sample| sample.lookup(key, Instant::now(), MAX_AGE))
-            })
-            .unwrap_or(IndependentObservation::Unavailable)
+    pub(super) fn lookup(
+        &self,
+        key: FlowKey,
+    ) -> (IndependentObservation, Option<UnavailableReason>) {
+        use UnavailableReason::*;
+        let unavailable = |reason| (IndependentObservation::Unavailable, Some(reason));
+        match self.0.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => unavailable(Busy),
+            Err(std::sync::TryLockError::Poisoned(_)) => unavailable(WorkerUnavailable),
+            Ok(state) => match &*state {
+                SampleState::NotReady => unavailable(NotReady),
+                SampleState::Failed => unavailable(Failed),
+                SampleState::Expired => unavailable(Expired),
+                SampleState::Stopped => unavailable(WorkerUnavailable),
+                SampleState::Ready(sample) => {
+                    let observation = sample.lookup(key, Instant::now(), MAX_AGE);
+                    if observation == IndependentObservation::Unavailable {
+                        unavailable(Expired)
+                    } else {
+                        (observation, None)
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -187,7 +217,7 @@ pub(super) struct IpHelperMonitor {
 
 impl IpHelperMonitor {
     pub(super) fn start(config: Config) -> Result<Self, BackendError> {
-        let source = IpHelperSource(Arc::new(Mutex::new(None)));
+        let source = IpHelperSource(Arc::new(Mutex::new(SampleState::NotReady)));
         let worker_source = source.clone();
         let (stop, rx) = mpsc::channel();
         let join = thread::Builder::new()
@@ -207,10 +237,10 @@ impl IpHelperMonitor {
                                 stats.nonempty_samples = stats.nonempty_samples.saturating_add(1);
                             }
                             if sample.is_fresh(Instant::now(), MAX_AGE) {
-                                Some(sample)
+                                SampleState::Ready(sample)
                             } else {
                                 stats.expired_samples = stats.expired_samples.saturating_add(1);
-                                None
+                                SampleState::Expired
                             }
                         }
                         Err(error) => {
@@ -222,7 +252,7 @@ impl IpHelperMonitor {
                                         stats.rejected_samples.saturating_add(1)
                                 }
                             }
-                            None
+                            SampleState::Failed
                         }
                     };
                     let elapsed = collection_started
@@ -245,7 +275,7 @@ impl IpHelperMonitor {
                     }
                 }
                 if let Ok(mut slot) = worker_source.0.lock() {
-                    *slot = None;
+                    *slot = SampleState::Stopped;
                 }
                 stats.sampler_elapsed_ms =
                     worker_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -283,6 +313,60 @@ impl Drop for IpHelperMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_reasons_do_not_reuse_prior_evidence() {
+        let source = IpHelperSource(Arc::new(Mutex::new(SampleState::NotReady)));
+        let (key, _) = decode_row(&[
+            5,
+            u32::from_ne_bytes([192, 0, 2, 1]),
+            u32::from(51000u16.to_be()),
+            u32::from_ne_bytes([198, 51, 100, 2]),
+            u32::from(443u16.to_be()),
+            42,
+        ])
+        .unwrap();
+        assert!(matches!(
+            source.lookup(key),
+            (
+                IndependentObservation::Unavailable,
+                Some(UnavailableReason::NotReady)
+            )
+        ));
+        *source.0.lock().unwrap() = SampleState::Failed;
+        assert!(matches!(
+            source.lookup(key),
+            (
+                IndependentObservation::Unavailable,
+                Some(UnavailableReason::Failed)
+            )
+        ));
+        *source.0.lock().unwrap() = SampleState::Expired;
+        assert!(matches!(
+            source.lookup(key),
+            (
+                IndependentObservation::Unavailable,
+                Some(UnavailableReason::Expired)
+            )
+        ));
+        let guard = source.0.lock().unwrap();
+        assert!(matches!(
+            source.lookup(key),
+            (
+                IndependentObservation::Unavailable,
+                Some(UnavailableReason::Busy)
+            )
+        ));
+        drop(guard);
+        *source.0.lock().unwrap() = SampleState::Stopped;
+        assert!(matches!(
+            source.lookup(key),
+            (
+                IndependentObservation::Unavailable,
+                Some(UnavailableReason::WorkerUnavailable)
+            )
+        ));
+    }
 
     #[test]
     fn fixed_owner_row_decodes_network_order() {

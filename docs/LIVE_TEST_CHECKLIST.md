@@ -84,3 +84,7 @@ Save stdout-only reports and use `research compare --observe-report observe.json
 ## Alpha.13 long-lived evidence coverage
 
 Use the controlled hold fixture and client in docs/architecture/INDEPENDENT_EVIDENCE.md, then repeat original short HTTP workload separately. Save client success report and both engine JSON reports. Compare independent_known_fraction and collection timing; coverage is per packet lookup, not unique connections. Run ETW manifest inventory separately; it starts no trace. Do not share raw ETL. No attribution acceptance until independently validated packet ownership.
+
+## Combined alpha.13/14 acceptance
+
+Alpha.13 physical tests deferred. Use the same long-lived local fixture and two clients, optionally WSL2 NAT on the test PC (first verify nonzero Observe packets). Run alpha.14 Observe and Passthrough, save engine/client reports, check coverage partition and unavailable reason partition. Verify fixture body and timed stop. ETW manifest-only is safe without a trace; optional local ETL schema v2 is required for etw-compare. No raw ETL upload; no loss/clock/ownership claims from schema comparison alone. Keep FR-007 open.
