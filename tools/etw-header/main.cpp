@@ -28,8 +28,9 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     wchar_t path[32768]{};
-    const DWORD length = GetFullPathNameW(argv[1], static_cast<DWORD>(_countof(path)), path, nullptr);
-    if (length == 0 || length >= _countof(path) || length < 7 ||
+    constexpr DWORD path_capacity = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+    const DWORD length = GetFullPathNameW(argv[1], path_capacity, path, nullptr);
+    if (length == 0 || length >= path_capacity || length < 7 ||
         path[1] != L':' || path[2] != L'\\' ||
         _wcsicmp(path + length - 4, L".etl") != 0) {
         std::fputs("Expected a local drive path ending in .etl\n", stderr);
