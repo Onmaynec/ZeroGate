@@ -40,7 +40,7 @@ fn read(path: &Path) -> Result<Run, String> {
     if data.len() > 65_536 {
         return Err("Report exceeds 64 KiB".into());
     }
-    serde_json::from_slice(&data).map_err(|_| "Invalid or incomplete alpha.12 run report".into())
+    serde_json::from_slice(&data).map_err(|_| "Invalid or incomplete run report".into())
 }
 
 fn number(value: &Value, key: &str) -> Result<u64, String> {
@@ -129,6 +129,7 @@ fn validate(run: &Run, mode: &str) -> Result<Value, String> {
         || compared.checked_add(number(stats, "out_of_scope")?) != Some(parsed)
         || verdict_total != compared
         || coverage_total != compared
+        || sum(flow, &["independent_not_ready", "independent_sample_failed", "independent_sample_expired", "independent_lock_busy", "independent_worker_unavailable"])? != number(flow,"independent_unavailable")?
         || sum(independent, &["empty_samples", "nonempty_samples"])? != successful
         || expired > successful
         || collection_max > collection_total
@@ -161,6 +162,11 @@ fn validate(run: &Run, mode: &str) -> Result<Value, String> {
         "independent_unverified":number(flow,"independent_unverified")?,
         "independent_conflict":number(flow,"independent_conflict")?,
         "independent_unavailable_lookups":number(flow,"independent_unavailable")?,
+        "independent_not_ready":number(flow,"independent_not_ready")?,
+        "independent_sample_failed":number(flow,"independent_sample_failed")?,
+        "independent_sample_expired":number(flow,"independent_sample_expired")?,
+        "independent_lock_busy":number(flow,"independent_lock_busy")?,
+        "independent_worker_unavailable":number(flow,"independent_worker_unavailable")?,
         "nonempty_samples":nonempty,
         "expired_samples":expired,
         "collection_mean_us":if samples>0 {Some(collection_total as f64 / samples as f64)} else {None},
@@ -201,7 +207,8 @@ mod tests {
                     "evidence_corroborated":0,"evidence_mixed_candidate_corroborated":2,"evidence_disagreement":0,
                     "evidence_independent_only":0,"evidence_flow_only":0,"evidence_no_evidence":0,
                     "evidence_unresolved_conflict":2,"evidence_independent_unavailable":0,"evidence_flow_unavailable":0,
-                    "independent_known":2,"independent_missing":2,"independent_unverified":0,"independent_conflict":0,"independent_unavailable":0},
+                    "independent_known":2,"independent_missing":2,"independent_unverified":0,"independent_conflict":0,"independent_unavailable":0,
+                    "independent_not_ready":0,"independent_sample_failed":0,"independent_sample_expired":0,"independent_lock_busy":0,"independent_worker_unavailable":0},
                 "independent_diagnostics":{"samples":10,"successful_samples":9,"failed_samples":1,"scoped_rows":2,"nonempty_samples":2,"empty_samples":7,"expired_samples":0,"collection_total_us":2000,"collection_max_us":500,"sampler_elapsed_ms":1000,"worker_failed":false}}
         })).unwrap()
     }
@@ -220,6 +227,9 @@ mod tests {
         b.research_profile.seconds = 30;
         assert!(compare_runs(&a, &b).is_err());
         b.research_profile.seconds = 60;
+        b.stats["flow_diagnostics"]["independent_lock_busy"] = json!(1);
+        assert!(compare_runs(&a, &b).is_err());
+        b.stats["flow_diagnostics"]["independent_lock_busy"] = json!(0);
         b.stats["flow_diagnostics"]["evidence_mixed_candidate_corroborated"] = json!(4);
         assert!(compare_runs(&a, &b).is_err());
     }

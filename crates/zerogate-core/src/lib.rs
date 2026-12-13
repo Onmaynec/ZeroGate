@@ -520,6 +520,11 @@ pub struct FlowDiagnostics {
     pub independent_unverified: u64,
     pub independent_conflict: u64,
     pub independent_unavailable: u64,
+    pub independent_not_ready: u64,
+    pub independent_sample_failed: u64,
+    pub independent_sample_expired: u64,
+    pub independent_lock_busy: u64,
+    pub independent_worker_unavailable: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

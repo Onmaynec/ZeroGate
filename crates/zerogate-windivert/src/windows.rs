@@ -2,7 +2,7 @@
 //! Буферы и структура OVERLAPPED живут до окончательного завершения операции I/O.
 use super::{verified_files, VerifiedFiles};
 mod ip_helper;
-use ip_helper::{IpHelperMonitor, IpHelperSource};
+use ip_helper::{IpHelperMonitor, IpHelperSource, UnavailableReason};
 use std::{
     ffi::{c_char, c_void, CString, OsStr},
     mem::{size_of, zeroed},
@@ -947,17 +947,27 @@ impl FlowMonitor {
         };
         let result = result.filter(|_| self.running.load(Ordering::Acquire));
         let independent = self.independent_source.as_ref().map(|source| {
-            let observation = source.lookup(key);
+            let (observation, unavailable_reason) = source.lookup(key);
             let verdict = compare_independent(
                 result
                     .as_ref()
                     .map(|(flow, system, candidate)| (flow, *system, candidate.as_ref())),
                 &observation,
             );
-            (observation, verdict)
+            (observation, verdict, unavailable_reason)
         });
         if let Ok(mut stats) = self.diagnostics.lock() {
-            if let Some((observation, verdict)) = independent {
+            if let Some((observation, verdict, unavailable_reason)) = independent {
+                if let Some(reason) = unavailable_reason {
+                    let counter = match reason {
+                        UnavailableReason::NotReady => &mut stats.independent_not_ready,
+                        UnavailableReason::Failed => &mut stats.independent_sample_failed,
+                        UnavailableReason::Expired => &mut stats.independent_sample_expired,
+                        UnavailableReason::Busy => &mut stats.independent_lock_busy,
+                        UnavailableReason::WorkerUnavailable => &mut stats.independent_worker_unavailable,
+                    };
+                    *counter = counter.saturating_add(1);
+                }
                 let coverage = match observation {
                     IndependentObservation::Known(_) => &mut stats.independent_known,
                     IndependentObservation::Missing => &mut stats.independent_missing,

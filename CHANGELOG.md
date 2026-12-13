@@ -1,5 +1,11 @@
 # История изменений
 
+## [0.3.0-alpha.14] — ETW Schema Validation & Evidence Readiness
+
+- ETW schema report v2: aggregate timestamp presence, regressions and span (no raw timestamps). Offline `research etw-compare` validates provider, event version, opcode, ordered field names and count partitions; distinguishes missing, mismatched and ambiguous schemas. Bounded 1 MiB UTF-8 JSON inputs; no payload values or owner inference.
+- Separate independent unavailable reasons: not ready, failed sample, expired sample, lock contention, worker unavailable. Existing evidence decisions unchanged; no stale fallback. Offline comparison validates partition and reports reasons.
+- Regression tests and combined alpha.13/14 protocol. No live ETW decoder, clock alignment or loss certification; physical alpha.13 acceptance deferred. No change to direct forwarding, filters or attribution.
+
 ## [0.3.0-alpha.13] — Evidence Coverage & ETW Research
 
 - Пять взаимоисключающих категорий покрытия IP Helper на lookup, empty/nonempty/expired samples, время сбора и фактическое время worker. Просроченный снимок не публикуется.
