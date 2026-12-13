@@ -88,3 +88,7 @@ Use the controlled hold fixture and client in docs/architecture/INDEPENDENT_EVID
 ## Combined alpha.13/14 acceptance
 
 Alpha.13 physical tests deferred. Use the same long-lived local fixture and two clients, optionally WSL2 NAT on the test PC (first verify nonzero Observe packets). Run alpha.14 Observe and Passthrough, save engine/client reports, check coverage partition and unavailable reason partition. Verify fixture body and timed stop. ETW manifest-only is safe without a trace; optional local ETL schema v2 is required for etw-compare. No raw ETL upload; no loss/clock/ownership claims from schema comparison alone. Keep FR-007 open.
+
+## Alpha.15 cumulative acceptance
+
+Alpha.13–14 physical tests deferred. Retest long-lived fixture and readiness metrics on alpha.15, run manifest inventory, optional isolated ETL inventory with trusted locally built `-HeaderTool target\\research\\zerogate-etw-header.exe`, compare schema reports. Confirm header report does not imply loss-free capture. CI builds helper and checks malformed file rejection; positive ETL header read and clock/loss assessment require physical test. Keep FR-007 open.

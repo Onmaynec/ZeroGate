@@ -1,5 +1,11 @@
 # История изменений
 
+## [0.3.0-alpha.15] — ETL Header Evidence & Research Reliability
+
+- Исправлена ошибка компиляции alpha.14 в json! schema verdict.
+- Native offline ETL header utility uses Windows SDK OpenTraceW / CloseTrace, reports header EventsLost, BuffersLost, BuffersWritten, mode and clock metadata; no ProcessTrace, event payloads, network requests or packet policy changes. Bounded local ETL input. Optional integration via -HeaderTool and offline ETW comparator. Zero loss counters, circular logs and report consistency do not certify completeness.
+- Manifest schema ambiguity includes field input/output types, not only names. New regression tests; CI compiles and packages helper and checks invalid ETL rejection. No live ETW ownership decoder.
+
 ## [0.3.0-alpha.14] — ETW Schema Validation & Evidence Readiness
 
 - ETW schema report v2: aggregate timestamp presence, regressions and span (no raw timestamps). Offline `research etw-compare` validates provider, event version, opcode, ordered field names and count partitions; distinguishes missing, mismatched and ambiguous schemas. Bounded 1 MiB UTF-8 JSON inputs; no payload values or owner inference.

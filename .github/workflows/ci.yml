@@ -25,6 +25,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Build native offline ETL header reader
+        shell: cmd
+        run: call scripts\build-etw-header.cmd
+      - name: Reject invalid ETL without starting a trace
+        shell: powershell
+        run: |
+          $bad = Join-Path $env:RUNNER_TEMP 'invalid-zerogate.etl'
+          [IO.File]::WriteAllBytes($bad, [byte[]](1,2,3,4))
+          try {
+            & ./target/research/zerogate-etw-header.exe $bad
+            if ($LASTEXITCODE -eq 0) { throw 'Invalid ETL accepted' }
+          } finally { Remove-Item -LiteralPath $bad -Force }
+          exit 0
       - name: Parse research scripts without starting trace
         shell: powershell
         run: |
@@ -57,6 +70,7 @@ jobs:
           New-Item -ItemType Directory -Path dist/ZeroGate/scripts,dist/ZeroGate/profiles -Force | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/zerogate.exe,README.md,LICENSE,THIRD_PARTY_NOTICES.md,CHANGELOG.md -Destination dist/ZeroGate
           Copy-Item scripts/prepare-driver.ps1,scripts/research-etw.ps1,scripts/research-hold-server.py,scripts/research-hold-client.ps1 -Destination dist/ZeroGate/scripts
+          Copy-Item target/research/zerogate-etw-header.exe -Destination dist/ZeroGate
           Copy-Item profiles/* -Recurse -Destination dist/ZeroGate/profiles
           Copy-Item docs -Recurse -Destination dist/ZeroGate
           & ./dist/ZeroGate/zerogate.exe strategy validate --strategy dist/ZeroGate/profiles/strategies/baseline.direct.toml --json

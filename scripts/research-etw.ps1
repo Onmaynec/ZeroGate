@@ -5,6 +5,9 @@ param(
     [switch]$Manifest,
     [Parameter(Mandatory=$true, ParameterSetName='Existing')]
     [string]$EtlPath,
+    [Parameter(ParameterSetName='Existing')]
+    [Parameter(ParameterSetName='Collect')]
+    [string]$HeaderTool,
     [Parameter(Mandatory=$true, ParameterSetName='Collect')]
     [switch]$Collect,
     [Parameter(Mandatory=$true, ParameterSetName='Collect')]
@@ -59,6 +62,15 @@ try {
     if ($file.PSIsContainer -or $file.Extension -ne '.etl' -or $file.Length -gt 64MB) {
         throw 'Expected a local ETL file of at most 64 MiB.'
     }
+    $headerDiagnostics = $null
+    if ($HeaderTool) {
+        $tool = Get-Item -LiteralPath $HeaderTool
+        if ($tool.PSIsContainer -or $tool.Extension -ne '.exe') { throw 'HeaderTool must be the locally built ZeroGate ETL header executable.' }
+        $headerJson = & $tool.FullName $file.FullName
+        if ($LASTEXITCODE -ne 0) { throw 'Native ETL header reader failed.' }
+        $headerDiagnostics = ($headerJson -join "`n") | ConvertFrom-Json
+        if ($headerDiagnostics.source -ne 'OpenTraceW.LogfileHeader' -or -not $headerDiagnostics.header_only) { throw 'Unexpected header tool response.' }
+    }
     $counts = @{}
     $examined = 0
     $selected = 0
@@ -105,6 +117,7 @@ try {
         provider_events=$selected; truncated=($examined -gt 100000); events_lost=$null;
         timestamps_present=$timestampsPresent; timestamps_missing=$timestampsMissing; timestamp_regressions=$timestampRegressions;
         timestamp_span_ms=if ($null -ne $minTicks) { [long][Math]::Floor(($maxTicks-$minTicks)/10000) } else { $null };
+        header_diagnostics=$headerDiagnostics;
         loss_verified=$false; attribution_tested=$false; schemas=@($counts.Values | Sort-Object id,version,opcode)
     } | ConvertTo-Json -Depth 6
 } finally {
