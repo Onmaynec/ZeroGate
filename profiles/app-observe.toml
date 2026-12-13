@@ -1,0 +1,15 @@
+schema_version = 1
+target = "192.0.2.1"
+port = 443
+transport = "tcp"
+mode = "observe"
+seconds = 30
+max_flows = 1024
+flow_timeout_seconds = 300
+
+# Full absolute paths only. Replace these examples with paths on your PC.
+[[applications]]
+executable = 'C:\Program Files\Example Browser\browser.exe'
+
+[[applications]]
+executable = 'C:\Program Files\Example Browser\browser-helper.exe'

@@ -33,6 +33,46 @@ fn example_config_validates_json() {
     assert_eq!(v["config"]["mode"], "observe");
 }
 #[test]
+fn dns_profile_is_udp_scoped_and_offline() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles/dns-observe.toml");
+    let x = command()
+        .args(["config", "plan", "--config"])
+        .arg(path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["driver_loaded"], false);
+    assert_eq!(v["targets"][0]["transport"], "udp");
+    assert_eq!(v["targets"][0]["port"], 53);
+    assert!(v["filter"].as_str().unwrap().contains("udp"));
+}
+
+#[test]
+fn application_scope_plan_is_offline_and_fail_open() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles/app-observe.toml");
+    let x = command()
+        .args(["config", "plan", "--config"])
+        .arg(path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["driver_loaded"], false);
+    assert_eq!(v["process_scope_enabled"], true);
+    assert_eq!(v["application_targets"].as_array().unwrap().len(), 2);
+    assert_eq!(v["unknown_process_policy"], "direct");
+    assert!(v["process_flow_filter"]
+        .as_str()
+        .unwrap()
+        .contains("remotePort == 443"));
+}
+
+#[test]
 fn help_describes_limitations() {
     let x = command().arg("--help").output().unwrap();
     assert!(x.status.success());
@@ -191,4 +231,75 @@ fn multi_record_tls_lab() {
     assert_eq!(v["reassembly_reversed_with_duplicate"], true);
     assert_eq!(v["expected_outcome"], "split");
     assert!(v["largest_output_payload"].as_u64().unwrap() <= 16);
+}
+
+#[test]
+fn dns_tcp_profile_enables_reassembly_without_driver() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/dns-tcp-observe.toml");
+    let x = command()
+        .args(["config", "plan", "--config"])
+        .arg(path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["driver_loaded"], false);
+    assert_eq!(v["targets"][0]["transport"], "tcp");
+    assert_eq!(v["targets"][0]["port"], 53);
+    assert_eq!(v["tcp_reassembly"], true);
+}
+
+#[test]
+fn probe_plan_is_offline_and_explicit() {
+    let x = command()
+        .args(["probe", "plan", "--service", "all", "--json"])
+        .output()
+        .unwrap();
+    assert!(x.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["network_accessed"], false);
+    assert_eq!(v["driver_loaded_by_probe"], false);
+    assert_eq!(v["endpoints"].as_array().unwrap().len(), 6);
+    assert_eq!(v["network_profile"], "system-route-v1");
+    assert!(v["not_tested"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("tls")));
+    for args in [
+        vec!["probe", "run"],
+        vec!["probe", "run", "--service", "example.org"],
+        vec!["probe", "run", "--service", "all", "--timeout-ms", "0"],
+    ] {
+        let x = command().args(args).output().unwrap();
+        assert_eq!(x.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn https_plan_does_not_launch_curl_or_access_network() {
+    let x = command()
+        .args([
+            "probe",
+            "plan",
+            "--service",
+            "telegram",
+            "--https",
+            "on",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(x.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["network_accessed"], false);
+    assert_eq!(v["schema_version"], 2);
+    assert_eq!(v["https_enabled"], true);
+    assert_eq!(v["network_profile"], "system-route-https-head-v1");
+    let x = command()
+        .args(["probe", "run", "--service", "all", "--https", "invalid"])
+        .output()
+        .unwrap();
+    assert_eq!(x.status.code(), Some(2));
 }

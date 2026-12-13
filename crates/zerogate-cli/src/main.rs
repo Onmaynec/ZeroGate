@@ -1,26 +1,43 @@
 //! Командный интерфейс ZeroGate. Сообщения stderr, результат stdout.
 #![forbid(unsafe_code)]
+mod connectivity;
+mod etw_research;
+mod research;
+
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, env, path::PathBuf, process::ExitCode};
 use zerogate_core::{Config, RunMode, Transport};
 use zerogate_strategy::{Protocol, Strategy};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = r#"ZeroGate — Anti-DPI Core (alpha)
+const HELP: &str = r#"ZeroGate — Advanced Connectivity Diagnostics (alpha)
 
 Использование:
   zerogate --version
   zerogate doctor [--driver-dir ПУТЬ] [--json]
   zerogate status [--json]
+  zerogate probe plan --service youtube|discord|telegram|all [--timeout-ms 100..5000] [--https on|off] [--json]
+  zerogate probe run --service youtube|discord|telegram|all [--timeout-ms 100..5000] [--https on|off] [--json]
   zerogate config validate --config ФАЙЛ [--json]
   zerogate config plan --config ФАЙЛ [--strategy ФАЙЛ] [--json]
   zerogate strategy validate --strategy ФАЙЛ [--json]
   zerogate lab run --strategy ФАЙЛ [--scenario СЦЕНАРИЙ] [--json]
   zerogate lab compare --suite ФАЙЛ [--json]
+  zerogate research compare --observe-report ФАЙЛ --passthrough-report ФАЙЛ [--json]
+  zerogate research etw-compare --manifest-report ФАЙЛ --trace-report ФАЙЛ [--json]
   Сценарии: tcp4, tcp6, tls4, tls6, tls4_records, tls6_records
   zerogate run --target IP --port ПОРТ [--transport tcp|udp]
                [--mode observe|passthrough] [--seconds 1..3600]
                [--strategy ФАЙЛ] [--driver-dir ПУТЬ] [--json]
   zerogate run --config ФАЙЛ [--strategy ФАЙЛ] [--driver-dir ПУТЬ] [--json]
+
+Для app scope задайте в TOML один или несколько блоков:
+  [[applications]]
+  executable = 'C:\Program Files\Vendor\app.exe'
+
+Указывайте полный абсолютный путь к .exe. Basename и wildcard запрещены.
+Сопоставление использует WinDivert FLOW events, PID + creation time и 5-tuple.
+Неоднозначная или отсутствующая identity считается unknown и не включается
+в app-scoped диагностику. Пакеты при этом остаются direct/passthrough.
 
 Режим observe только наблюдает. Passthrough перехватывает и возвращает
 байты без изменения. Обход DPI в этой версии ещё не реализован в живом режиме.
@@ -183,20 +200,81 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let o = Options::parse(&args[1..], &["--driver-dir"])?;
             let path = o.driver_dir()?;
             let os = zerogate_windivert::supported();
+            let elevation = zerogate_windivert::is_elevated().ok();
             let verify = zerogate_windivert::verify_driver_dir(&path);
             let verified = verify.is_ok();
             let error = verify.err().map(|e| e.to_string());
             emit(
                 o.json,
-                json!({"schema_version":1,"version":VERSION,"platform":env::consts::OS,"arch":env::consts::ARCH,"platform_supported":os,"driver_files_verified":verified,"driver_error":error,"live_driver_tested":false}),
+                json!({"schema_version":1,"version":VERSION,"platform":env::consts::OS,"arch":env::consts::ARCH,"platform_supported":os,"is_elevated":elevation,"driver_files_verified":verified,"driver_error":error,"live_driver_tested":false}),
                 || {
                     println!("ZeroGate {VERSION}\nПлатформа: {} {}\nПоддержка живого режима: {}\nФайлы WinDivert: {}\nДрайвер не загружался, живой тест не выполнялся.",env::consts::OS,env::consts::ARCH,if os{"да"}else{"нет"},if verified{"хеши совпадают"}else{"не подтверждены"});
+                    println!("Administrator elevation: {elevation:?}");
                     if let Some(e) = &error {
                         eprintln!("{e}");
                     }
                 },
             );
             Ok(if os && verified { 0 } else { 5 })
+        }
+        "probe" if matches!(args.get(1).map(String::as_str), Some("plan" | "run")) => {
+            let o = Options::parse(&args[2..], &["--service", "--timeout-ms", "--https"])?;
+            let service = o.required("--service")?;
+            let endpoints = connectivity::endpoints(service).map_err(|e| CliError::new(2, e))?;
+            let budget =
+                connectivity::timeout(o.get("--timeout-ms")).map_err(|e| CliError::new(2, e))?;
+            let https =
+                connectivity::https_enabled(o.get("--https")).map_err(|e| CliError::new(2, e))?;
+            if args[1] == "plan" {
+                emit(
+                    o.json,
+                    json!({"schema_version":2,"version":VERSION,"network_profile":if https {connectivity::HTTPS_PROFILE} else {connectivity::PROFILE},"timeout_ms":budget.as_millis() as u64,"endpoints":endpoints,"checks":if https {vec!["system_resolution","tcp_ipv4","tcp_ipv6","https_ipv4","https_ipv6"]} else {vec!["system_resolution","tcp_ipv4","tcp_ipv6"]},"not_tested":if https {vec!["http_api","quic","user_function"]} else {vec!["tls","http_api","quic","user_function"]},"https_enabled":https,"network_accessed":false,"driver_loaded_by_probe":false}),
+                    || {
+                        println!("План без сетевых запросов:");
+                        for e in &endpoints {
+                            println!("{} {} {}:{}", e.service, e.component, e.host, e.port);
+                        }
+                        println!("Системный resolver и TCP IPv4/IPv6; HTTPS HEAD: {https}.");
+                        println!("HTTP API, QUIC и функции сервисов не проверяются.");
+                    },
+                );
+                return Ok(0);
+            }
+            let report = connectivity::run(&endpoints, budget, VERSION, https);
+            emit(o.json, json!(report), || {
+                for e in &report.endpoints {
+                    println!(
+                        "{} {}: resolution {:?}, TCP/IPv4 {:?}, TCP/IPv6 {:?}",
+                        e.endpoint.service,
+                        e.endpoint.host,
+                        e.system_resolution.status,
+                        e.tcp_ipv4.status,
+                        e.tcp_ipv6.status
+                    );
+                }
+                if https {
+                    for e in &report.endpoints {
+                        println!(
+                            "{} HTTPS IPv4 {:?}/{:?}, IPv6 {:?}/{:?}",
+                            e.endpoint.host,
+                            e.https_ipv4.tls,
+                            e.https_ipv4.http_status,
+                            e.https_ipv6.tls,
+                            e.https_ipv6.http_status
+                        );
+                    }
+                }
+                println!("HTTP API, QUIC и функции сервисов не проверены.");
+            });
+            Ok(
+                if report.all_endpoints_tcp_reachable
+                    && report.all_endpoints_https_responded.unwrap_or(true)
+                {
+                    0
+                } else {
+                    6
+                },
+            )
         }
         "status" => {
             let o = Options::parse(&args[1..], &[])?;
@@ -251,13 +329,35 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let strategy = selected_strategy(&o, &c, false)?;
             let filter = c.filter().map_err(|e| CliError::new(3, e))?;
             let targets = c.targets().collect::<Vec<_>>();
+            let process_scope_enabled = !c.applications.is_empty();
+            let process_flow_filter = if process_scope_enabled {
+                Some(c.flow_filter().map_err(|e| CliError::new(3, e))?)
+            } else {
+                None
+            };
+            let process_socket_filter = if c.socket_evidence {
+                Some(c.socket_filter().map_err(|e| CliError::new(3, e))?)
+            } else {
+                None
+            };
+            let application_targets = c
+                .applications
+                .iter()
+                .map(|app| app.executable.as_str())
+                .collect::<Vec<_>>();
             let operation = strategy.as_ref().map_or("direct", |s| s.operation_name());
             let live_allowed = strategy.as_ref().is_none_or(|s| s.live_allowed());
             emit(
                 o.json,
-                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"driver_loaded":false}),
+                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"process_scope_enabled":process_scope_enabled,"process_flow_filter":process_flow_filter,"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence,"independent_source":if c.independent_evidence {Some("ip_helper_ipv4_tcp_snapshot")} else {None},"process_socket_filter":process_socket_filter,"application_targets":application_targets,"unknown_process_policy":"direct","driver_loaded":false}),
                 || {
-                    println!("План (без загрузки драйвера): {:?}, целей: {}\nФильтр: {filter}\nОперация: {operation}; живой режим разрешён схемой: {live_allowed}",c.mode,targets.len());
+                    if c.independent_evidence {
+                        println!("Independent evidence: IP Helper IPv4 TCP (diagnostic only)");
+                    }
+                    if let Some(filter) = &process_socket_filter {
+                        println!("SOCKET evidence (diagnostic only): {filter}");
+                    }
+                    println!("План (без загрузки драйвера): {:?}, целей: {}\nФильтр пакетов: {filter}\nApp scope: {}; FLOW filter: {}\nОперация: {operation}; живой режим разрешён схемой: {live_allowed}",c.mode,targets.len(),if process_scope_enabled{"включён"}else{"выключен"},process_flow_filter.as_deref().unwrap_or("не требуется"));
                 },
             );
             Ok(0)
@@ -287,6 +387,43 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 }
             });
             Ok(if report.passed { 0 } else { 10 })
+        }
+        "research" if args.get(1).map(String::as_str) == Some("etw-compare") => {
+            let o = Options::parse(&args[2..], &["--manifest-report", "--trace-report"])?;
+            let report = etw_research::compare(
+                &PathBuf::from(o.required("--manifest-report")?),
+                &PathBuf::from(o.required("--trace-report")?),
+            )
+            .map_err(|e| CliError::new(3, e))?;
+            println!(
+                "{}",
+                if o.json {
+                    report.to_string()
+                } else {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| CliError::new(3, e.to_string()))?
+                }
+            );
+            Ok(0)
+        }
+        "research" if args.get(1).map(String::as_str) == Some("compare") => {
+            let o = Options::parse(&args[2..], &["--observe-report", "--passthrough-report"])?;
+            let report = research::compare(
+                &PathBuf::from(o.required("--observe-report")?),
+                &PathBuf::from(o.required("--passthrough-report")?),
+            )
+            .map_err(|e| CliError::new(3, e))?;
+            // Same structured result in human and machine modes; no network access.
+            println!(
+                "{}",
+                if o.json {
+                    report.to_string()
+                } else {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| CliError::new(3, e.to_string()))?
+                }
+            );
+            Ok(0)
         }
         "run" => {
             let o = Options::parse(
@@ -323,10 +460,21 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 zerogate_windivert::run(&c, &dir).map_err(|e| CliError::new(10, e.to_string()))?;
             emit(
                 o.json,
-                json!({"schema_version":1,"status":"stopped","strategy":strategy.as_ref().map(|s|&s.id),"stats":s}),
+                json!({"schema_version":1,"version":VERSION,"mode":c.mode,"research_profile":{"seconds":c.seconds,"target_count":c.targets().count(),"application_count":c.applications.len(),"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence},"status":"stopped","strategy":strategy.as_ref().map(|s|&s.id),"stats":s}),
                 || {
                     println!("Перехват остановлен. Пакеты: {}; байты: {}; отправлено: {}; разобрано: {}; не разобрано: {}; активные потоки: {}; лимит потоков: {}",s.packets,s.bytes,s.forwarded,s.parsed,s.unparsed,s.active_flows,s.flow_limit_hits);
-                    println!("HTTP: {}; TLS ClientHello: {}; кандидаты QUIC: {}; вне области: {}; остановка: {:?}",s.protocols.http_requests,s.protocols.tls_client_hellos,s.protocols.quic_candidates,s.out_of_scope,s.stop_reason);
+                    println!("HTTP: {}; TLS ClientHello: {}; DNS: запросы {}, ответы {}, ошибки {}, truncated {}; QUIC: кандидаты {}, Initial {}, 0-RTT {}, Handshake {}, Retry {}, VN {}; вне области: {}; остановка: {:?}",s.protocols.http_requests,s.protocols.tls_client_hellos,s.protocols.dns_queries,s.protocols.dns_responses,s.protocols.dns_errors,s.protocols.dns_truncated,s.protocols.quic_candidates,s.protocols.quic_initial,s.protocols.quic_zero_rtt,s.protocols.quic_handshake,s.protocols.quic_retry,s.protocols.quic_version_negotiation,s.out_of_scope,s.stop_reason);
+                    println!(
+                        "App scope: {}; совпадения {}; исключено {}; unknown {}",
+                        if s.application_scope_enabled {
+                            "включён"
+                        } else {
+                            "выключен"
+                        },
+                        s.app_scope_matched,
+                        s.app_scope_excluded,
+                        s.app_scope_unknown
+                    );
                     if let Some(r) = &s.reassembly {
                         println!(
                             "TCP-префиксы: HTTP {}; TLS {}; конфликты {}; лимит потоков {}",
@@ -334,6 +482,14 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                             r.tls_client_hellos,
                             r.overlap_conflicts,
                             r.capacity_hits
+                        );
+                        println!(
+                            "DNS/TCP: запросы {}; ответы {}; ошибки {}; malformed {}; лимиты {}",
+                            r.dns_tcp_queries,
+                            r.dns_tcp_responses,
+                            r.dns_tcp_errors,
+                            r.dns_tcp_malformed,
+                            r.dns_tcp_limit_hits
                         );
                     }
                 },

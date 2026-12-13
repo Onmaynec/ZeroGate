@@ -6,11 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 use zerogate_packet::{FlowKey, PacketInfo};
-use zerogate_protocol::{inspect_payload, Observation};
+use zerogate_protocol::{inspect_dns_tcp_frame, inspect_payload, DnsTcpFrame, Observation};
 
 /// Максимум handshake с заголовками ограниченного числа TLS-записей.
 pub const PREFIX_LIMIT: usize = zerogate_protocol::TLS_PREFIX_LIMIT;
 pub const MAX_STREAMS: usize = 128;
+const MAX_DNS_TCP_FRAMES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Insert {
@@ -74,6 +75,8 @@ struct Stream {
     base: u32,
     last: Instant,
     prefix: Option<Prefix>,
+    dns_offset: usize,
+    dns_frames: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -87,6 +90,14 @@ pub struct StreamStats {
     pub tls_ech_present: u64,
     pub unknown: u64,
     pub malformed: u64,
+    pub dns_tcp_queries: u64,
+    pub dns_tcp_responses: u64,
+    pub dns_tcp_errors: u64,
+    pub dns_tcp_truncated: u64,
+    pub dns_tcp_unknown: u64,
+    pub dns_tcp_malformed: u64,
+    pub dns_tcp_limit_hits: u64,
+    pub dns_tcp_partial_fin: u64,
     pub overlap_conflicts: u64,
     pub capacity_hits: u64,
     pub prefix_limit_hits: u64,
@@ -163,6 +174,8 @@ impl StreamTable {
                         base,
                         last: now,
                         prefix: Some(Prefix::new()),
+                        dns_offset: 0,
+                        dns_frames: 0,
                     },
                 );
                 inc(&mut self.stats.anchored);
@@ -175,6 +188,7 @@ impl StreamTable {
             return;
         };
         stream.last = now;
+        let dns_tcp = key.source_port == 53 || key.destination_port == 53;
         if let Some(prefix) = stream.prefix.as_mut() {
             match prefix.insert(stream.base, tcp.data_sequence(), data) {
                 Insert::Conflict => {
@@ -182,6 +196,16 @@ impl StreamTable {
                     stream.prefix = None;
                 }
                 Insert::Unchanged => {}
+                Insert::Advanced if dns_tcp => {
+                    if inspect_dns_prefix(
+                        prefix.contiguous(),
+                        &mut stream.dns_offset,
+                        &mut stream.dns_frames,
+                        &mut self.stats,
+                    ) {
+                        stream.prefix = None;
+                    }
+                }
                 Insert::Advanced => {
                     let observation = inspect_payload(info.flow.transport, prefix.contiguous());
                     match observation {
@@ -220,9 +244,68 @@ impl StreamTable {
             }
         }
         if tcp.fin() {
+            if dns_tcp
+                && stream
+                    .prefix
+                    .as_ref()
+                    .is_some_and(|p| p.contiguous > stream.dns_offset)
+            {
+                inc(&mut self.stats.dns_tcp_partial_fin);
+            }
             self.entries.remove(&key);
         }
     }
+}
+
+/// Returns true when the bounded diagnostic prefix must be released.
+fn inspect_dns_prefix(
+    data: &[u8],
+    offset: &mut usize,
+    frames: &mut usize,
+    stats: &mut StreamStats,
+) -> bool {
+    while *offset < data.len() {
+        if *frames >= MAX_DNS_TCP_FRAMES {
+            inc(&mut stats.dns_tcp_limit_hits);
+            return true;
+        }
+        match inspect_dns_tcp_frame(&data[*offset..]) {
+            DnsTcpFrame::Incomplete => break,
+            DnsTcpFrame::Malformed => {
+                inc(&mut stats.dns_tcp_malformed);
+                return true;
+            }
+            DnsTcpFrame::Limit => {
+                inc(&mut stats.dns_tcp_limit_hits);
+                return true;
+            }
+            DnsTcpFrame::Complete {
+                observation,
+                consumed,
+            } => {
+                match observation {
+                    Observation::DnsQuery => inc(&mut stats.dns_tcp_queries),
+                    Observation::DnsResponse { rcode, truncated } => {
+                        inc(&mut stats.dns_tcp_responses);
+                        if rcode != 0 {
+                            inc(&mut stats.dns_tcp_errors);
+                        }
+                        if truncated {
+                            inc(&mut stats.dns_tcp_truncated);
+                        }
+                    }
+                    _ => inc(&mut stats.dns_tcp_unknown),
+                }
+                *offset += consumed;
+                *frames += 1;
+            }
+        }
+    }
+    if data.len() == PREFIX_LIMIT || *frames == MAX_DNS_TCP_FRAMES {
+        inc(&mut stats.dns_tcp_limit_hits);
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -248,6 +331,48 @@ mod tests {
         let p = packet(seq, flags, data, port);
         t.observe(&parse(&p).unwrap(), &p, now);
     }
+    fn send_dns(t: &mut StreamTable, now: Instant, seq: u32, flags: u8, data: &[u8]) {
+        let mut p = packet(seq, flags, data, 1234);
+        p[22..24].copy_from_slice(&53u16.to_be_bytes());
+        t.observe(&parse(&p).unwrap(), &p, now);
+    }
+
+    #[test]
+    fn dns_tcp_multiple_frames_across_segments_without_retransmit_duplicates() {
+        let now = Instant::now();
+        let mut t = StreamTable::new(1, Duration::from_secs(10), now);
+        let frame = [0, 17, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+        send_dns(&mut t, now, 100, 2, b"");
+        send_dns(&mut t, now, 102, 16, &frame[1..]);
+        assert_eq!(t.stats().dns_tcp_queries, 0);
+        send_dns(&mut t, now, 101, 16, &frame[..1]);
+        send_dns(&mut t, now, 101, 16, &frame);
+        assert_eq!(t.stats().dns_tcp_queries, 1);
+        let mut pair = frame.to_vec();
+        pair.extend_from_slice(&frame);
+        send_dns(&mut t, now, 120, 16, &pair);
+        assert_eq!(t.stats().dns_tcp_queries, 3);
+        send_dns(&mut t, now, 158, 17, &[0]);
+        assert_eq!(t.stats().dns_tcp_partial_fin, 1);
+        assert_eq!(t.stats().active, 0);
+    }
+
+    #[test]
+    fn dns_tcp_frame_budget_and_malformed_prefix() {
+        let now = Instant::now();
+        let mut t = StreamTable::new(1, Duration::from_secs(10), now);
+        let frame = [0, 17, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+        send_dns(&mut t, now, 100, 2, b"");
+        send_dns(&mut t, now, 101, 16, &frame.repeat(33));
+        assert_eq!(t.stats().dns_tcp_queries, 32);
+        assert_eq!(t.stats().dns_tcp_limit_hits, 1);
+        assert_eq!(t.stats().buffering, 0);
+        send_dns(&mut t, now, 200, 2, b"");
+        send_dns(&mut t, now, 201, 16, &[0, 0]);
+        assert_eq!(t.stats().dns_tcp_malformed, 1);
+        assert_eq!(t.stats().buffering, 0);
+    }
+
     #[test]
     fn out_of_order_wrap_retransmission() {
         let now = Instant::now();
