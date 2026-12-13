@@ -182,7 +182,10 @@ pub(super) enum UnavailableReason {
 }
 
 impl IpHelperSource {
-    pub(super) fn lookup(&self, key: FlowKey) -> (IndependentObservation, Option<UnavailableReason>) {
+    pub(super) fn lookup(
+        &self,
+        key: FlowKey,
+    ) -> (IndependentObservation, Option<UnavailableReason>) {
         use UnavailableReason::*;
         let unavailable = |reason| (IndependentObservation::Unavailable, Some(reason));
         match self.0.try_lock() {
@@ -201,7 +204,7 @@ impl IpHelperSource {
                         (observation, None)
                     }
                 }
-            }
+            },
         }
     }
 }
@@ -314,17 +317,55 @@ mod tests {
     #[test]
     fn unavailable_reasons_do_not_reuse_prior_evidence() {
         let source = IpHelperSource(Arc::new(Mutex::new(SampleState::NotReady)));
-        let (key, _) = decode_row(&[5, u32::from_ne_bytes([192,0,2,1]), u32::from(51000u16.to_be()),u32::from_ne_bytes([198,51,100,2]),u32::from(443u16.to_be()),42]).unwrap();
-        assert!(matches!(source.lookup(key), (IndependentObservation::Unavailable, Some(UnavailableReason::NotReady))));
+        let (key, _) = decode_row(&[
+            5,
+            u32::from_ne_bytes([192, 0, 2, 1]),
+            u32::from(51000u16.to_be()),
+            u32::from_ne_bytes([198, 51, 100, 2]),
+            u32::from(443u16.to_be()),
+            42,
+        ])
+        .unwrap();
+        assert!(matches!(
+            source.lookup(key),
+            (
+                IndependentObservation::Unavailable,
+                Some(UnavailableReason::NotReady)
+            )
+        ));
         *source.0.lock().unwrap() = SampleState::Failed;
-        assert!(matches!(source.lookup(key), (IndependentObservation::Unavailable, Some(UnavailableReason::Failed))));
+        assert!(matches!(
+            source.lookup(key),
+            (
+                IndependentObservation::Unavailable,
+                Some(UnavailableReason::Failed)
+            )
+        ));
         *source.0.lock().unwrap() = SampleState::Expired;
-        assert!(matches!(source.lookup(key), (IndependentObservation::Unavailable, Some(UnavailableReason::Expired))));
-        let guard=source.0.lock().unwrap();
-        assert!(matches!(source.lookup(key), (IndependentObservation::Unavailable, Some(UnavailableReason::Busy))));
+        assert!(matches!(
+            source.lookup(key),
+            (
+                IndependentObservation::Unavailable,
+                Some(UnavailableReason::Expired)
+            )
+        ));
+        let guard = source.0.lock().unwrap();
+        assert!(matches!(
+            source.lookup(key),
+            (
+                IndependentObservation::Unavailable,
+                Some(UnavailableReason::Busy)
+            )
+        ));
         drop(guard);
         *source.0.lock().unwrap() = SampleState::Stopped;
-        assert!(matches!(source.lookup(key), (IndependentObservation::Unavailable, Some(UnavailableReason::WorkerUnavailable))));
+        assert!(matches!(
+            source.lookup(key),
+            (
+                IndependentObservation::Unavailable,
+                Some(UnavailableReason::WorkerUnavailable)
+            )
+        ));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Командный интерфейс ZeroGate. Сообщения stderr, результат stdout.
 #![forbid(unsafe_code)]
 mod connectivity;
-mod research;
 mod etw_research;
+mod research;
 
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, env, path::PathBuf, process::ExitCode};
@@ -393,8 +393,17 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let report = etw_research::compare(
                 &PathBuf::from(o.required("--manifest-report")?),
                 &PathBuf::from(o.required("--trace-report")?),
-            ).map_err(|e| CliError::new(3, e))?;
-            println!("{}", if o.json { report.to_string() } else { serde_json::to_string_pretty(&report).map_err(|e| CliError::new(3, e.to_string()))? });
+            )
+            .map_err(|e| CliError::new(3, e))?;
+            println!(
+                "{}",
+                if o.json {
+                    report.to_string()
+                } else {
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| CliError::new(3, e.to_string()))?
+                }
+            );
             Ok(0)
         }
         "research" if args.get(1).map(String::as_str) == Some("compare") => {

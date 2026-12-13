@@ -964,7 +964,9 @@ impl FlowMonitor {
                         UnavailableReason::Failed => &mut stats.independent_sample_failed,
                         UnavailableReason::Expired => &mut stats.independent_sample_expired,
                         UnavailableReason::Busy => &mut stats.independent_lock_busy,
-                        UnavailableReason::WorkerUnavailable => &mut stats.independent_worker_unavailable,
+                        UnavailableReason::WorkerUnavailable => {
+                            &mut stats.independent_worker_unavailable
+                        }
                     };
                     *counter = counter.saturating_add(1);
                 }

@@ -129,7 +129,16 @@ fn validate(run: &Run, mode: &str) -> Result<Value, String> {
         || compared.checked_add(number(stats, "out_of_scope")?) != Some(parsed)
         || verdict_total != compared
         || coverage_total != compared
-        || sum(flow, &["independent_not_ready", "independent_sample_failed", "independent_sample_expired", "independent_lock_busy", "independent_worker_unavailable"])? != number(flow,"independent_unavailable")?
+        || sum(
+            flow,
+            &[
+                "independent_not_ready",
+                "independent_sample_failed",
+                "independent_sample_expired",
+                "independent_lock_busy",
+                "independent_worker_unavailable",
+            ],
+        )? != number(flow, "independent_unavailable")?
         || sum(independent, &["empty_samples", "nonempty_samples"])? != successful
         || expired > successful
         || collection_max > collection_total
