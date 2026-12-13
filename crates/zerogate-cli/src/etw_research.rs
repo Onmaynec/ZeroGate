@@ -177,7 +177,7 @@ fn compare_reports(
         details.push(json!({
             "id":schema.id,"version":schema.version,"opcode":schema.opcode,
             "events":schema.count,
-            "result":["field_names_match","field_names_differ","not_declared","ambiguous_manifest","opcode_missing"][category]
+            "result":(["field_names_match","field_names_differ","not_declared","ambiguous_manifest","opcode_missing"][category])
         }));
     }
     if event_total != trace.provider_events {
