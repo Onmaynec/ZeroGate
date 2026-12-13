@@ -150,12 +150,7 @@ fn compare_reports(
         declared
             .entry((schema.id, schema.version, schema.opcode))
             .or_default()
-            .insert(
-                schema
-                    .fields
-                    .iter()
-                    .collect(),
-            );
+            .insert(schema.fields.iter().collect());
     }
     let mut seen = BTreeSet::new();
     let mut totals = [0u64; 5];
@@ -182,7 +177,16 @@ fn compare_reports(
             match declared.get(&key) {
                 None => 2,
                 Some(layouts) if layouts.len() != 1 => 3,
-                Some(layouts) if layouts.iter().next().is_some_and(|layout| layout.iter().map(|field| field.name.as_str()).eq(schema.fields.iter().map(String::as_str))) => 0,
+                Some(layouts)
+                    if layouts.iter().next().is_some_and(|layout| {
+                        layout
+                            .iter()
+                            .map(|field| field.name.as_str())
+                            .eq(schema.fields.iter().map(String::as_str))
+                    }) =>
+                {
+                    0
+                }
                 Some(_) => 1,
             }
         };
@@ -199,7 +203,11 @@ fn compare_reports(
     if event_total != trace.provider_events {
         return Err("Trace schema counts do not partition provider events".into());
     }
-    let header = trace.header_diagnostics.as_ref().map(validate_header).transpose()?;
+    let header = trace
+        .header_diagnostics
+        .as_ref()
+        .map(validate_header)
+        .transpose()?;
     let complete_match = event_total > 0
         && totals[0] == event_total
         && !manifest.truncated
@@ -277,28 +285,28 @@ mod tests {
             "id":12,"version":1,"opcode":10,"fields":[{"name":"PID","input_type":"win:UInt64","output_type":""},{"name":"size","input_type":"win:UInt32","output_type":""}]
         })).unwrap();
         m.schemas.push(other);
-        let result=compare_reports(&m,&trace()).unwrap();
-        assert_eq!(result["event_counts"]["ambiguous_manifest"],7);
-        assert_eq!(result["event_counts"]["field_names_match"],0);
+        let result = compare_reports(&m, &trace()).unwrap();
+        assert_eq!(result["event_counts"]["ambiguous_manifest"], 7);
+        assert_eq!(result["event_counts"]["field_names_match"], 0);
     }
 
     #[test]
     fn header_loss_is_reported_but_zero_does_not_certify_completeness() {
-        let mut t=trace();
+        let mut t = trace();
         let mut h: HeaderDiagnostics=serde_json::from_value(json!({
             "schema_version":1,"source":"OpenTraceW.LogfileHeader","events_lost":3,"buffers_lost":0,"buffers_written":10,"log_file_mode":2,"clock_type":1,"perf_frequency":10000000,"pointer_size":8,"header_only":true
         })).unwrap();
-        assert_eq!(validate_header(&h).unwrap()["loss_reported"],true);
-        h.events_lost=0;
-        t.header_diagnostics=Some(h);
-        let result=compare_reports(&manifest(),&t).unwrap();
-        assert_eq!(result["header_diagnostics"]["loss_reported"],false);
-        assert_eq!(result["header_diagnostics"]["circular_mode"],true);
-        assert_eq!(result["header_diagnostics"]["completeness_verified"],false);
-        assert_eq!(result["loss_verified"],false);
-        assert_eq!(result["attribution_accepted"],false);
-        t.header_diagnostics.as_mut().unwrap().header_only=false;
-        assert!(compare_reports(&manifest(),&t).is_err());
+        assert_eq!(validate_header(&h).unwrap()["loss_reported"], true);
+        h.events_lost = 0;
+        t.header_diagnostics = Some(h);
+        let result = compare_reports(&manifest(), &t).unwrap();
+        assert_eq!(result["header_diagnostics"]["loss_reported"], false);
+        assert_eq!(result["header_diagnostics"]["circular_mode"], true);
+        assert_eq!(result["header_diagnostics"]["completeness_verified"], false);
+        assert_eq!(result["loss_verified"], false);
+        assert_eq!(result["attribution_accepted"], false);
+        t.header_diagnostics.as_mut().unwrap().header_only = false;
+        assert!(compare_reports(&manifest(), &t).is_err());
     }
 
     #[test]

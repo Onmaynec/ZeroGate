@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <evntrace.h>
+#include <evntcons.h>
 #include <cstdio>
 #include <cwchar>
 
@@ -60,7 +61,7 @@ int wmain(int argc, wchar_t** argv) {
     const TRACEHANDLE handle = OpenTraceW(&trace);
     if (handle == INVALID_PROCESSTRACE_HANDLE) return error("OpenTraceW", GetLastError());
     // OpenTrace fills LogfileHeader. Do not call ProcessTrace: no records are consumed.
-    const auto& h = trace.LogfileHeader;
+    const auto h = trace.LogfileHeader;
     const DWORD status = CloseTrace(handle);
     if (status != ERROR_SUCCESS) return error("CloseTrace", status);
     std::printf(
