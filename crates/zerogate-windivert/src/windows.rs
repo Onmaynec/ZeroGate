@@ -1372,7 +1372,10 @@ mod process_flow_tests {
         };
         assert_eq!(network_packet_direction(&address), PacketDirection::Inbound);
         address.flags = 1 << 17;
-        assert_eq!(network_packet_direction(&address), PacketDirection::Outbound);
+        assert_eq!(
+            network_packet_direction(&address),
+            PacketDirection::Outbound
+        );
         for flags in [2, 1 << 8, 1 << 18, 1 << 19] {
             address.flags = flags;
             assert_eq!(network_packet_direction(&address), PacketDirection::Unknown);

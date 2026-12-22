@@ -2,6 +2,7 @@
 """Offline, privacy-limited comparison of ZeroGate probe run JSON reports."""
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -19,6 +20,17 @@ STATUSES = {'ok', 'timeout', 'resolution_error', 'no_eligible_address',
             'no_address_for_family', 'refused', 'network_error', 'skipped',
             'not_tested', 'tool_unavailable', 'tls_error', 'certificate_error',
             'http_error', 'indeterminate'}
+EXTENDED_STATUSES = STATUSES | {'unsupported', 'quic_unavailable', 'unexpected_response', 'response_limit'}
+PUBLIC = {
+    'www.youtube.com': ('public_video_metadata', 'GET', '/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DM7lc1UVf-VE&format=json', 'application/json'),
+    'i.ytimg.com': ('public_thumbnail', 'GET', '/vi/M7lc1UVf-VE/default.jpg', 'image/jpeg'),
+    'discord.com': ('public_gateway_discovery', 'GET', '/api/v10/gateway', 'application/json'),
+    'gateway.discord.gg': ('websocket_session', 'unsupported', None, None),
+    't.me': ('public_link_head', 'HEAD', '/telegram', None),
+    'api.telegram.org': ('authenticated_bot_api', 'unsupported', None, None),
+}
+EXTENDED_CHECKS = ('public_ipv4', 'public_ipv6', 'http3_ipv4', 'http3_ipv6')
+
 
 class InvalidReport(ValueError):
     pass
@@ -32,24 +44,30 @@ def load(path):
         if len(data) > 262144:
             raise InvalidReport('report exceeds 256 KiB')
         report = json.loads(data)
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except InvalidReport:
+        raise
+    except (OSError, ValueError, RecursionError) as exc:
         raise InvalidReport('cannot read a valid JSON report') from exc
-    if not isinstance(report, dict) or report.get('schema_version') != 2:
-        raise InvalidReport('expected probe run schema_version=2')
-    for key in ('version', 'network_profile'):
-        if not isinstance(report.get(key), str) or not report[key]:
-            raise InvalidReport('invalid '+key)
+    if not isinstance(report, dict) or type(report.get('schema_version')) is not int or report['schema_version'] not in (2, 3):
+        raise InvalidReport('expected probe run schema_version=2 or 3')
+    extended = report['schema_version'] == 3
+    if type(report.get('version')) is not str or not re.fullmatch(r'[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-(?:alpha|beta|rc)\.[0-9]{1,9})?', report['version']):
+        raise InvalidReport('invalid version')
     if not isinstance(report.get('timeout_ms'), int) or isinstance(report['timeout_ms'], bool) or not 100 <= report['timeout_ms'] <= 5000:
         raise InvalidReport('invalid timeout_ms')
     if type(report.get('https_enabled')) is not bool:
         raise InvalidReport('invalid https_enabled')
-    if report['network_profile'] != ('system-route-https-head-v1' if report['https_enabled'] else 'system-route-v1'):
+    if extended and not report['https_enabled']:
+        raise InvalidReport('extended profile requires HTTPS')
+    profile = ('system-route-extended-v1' if extended else
+               'system-route-https-head-v1' if report['https_enabled'] else 'system-route-v1')
+    if report.get('network_profile') != profile:
         raise InvalidReport('network profile and HTTPS setting disagree')
     if report.get('driver_loaded_by_probe') is not False or report.get('strategy_changed') is not False:
         raise InvalidReport('not a passive ZeroGate probe report')
     if report.get('service_functionality_verified') is not False:
         raise InvalidReport('unverifiable functionality claim')
-    if not isinstance(report.get('started_unix_ms'), int) or type(report['started_unix_ms']) is bool or report['started_unix_ms'] < 0:
+    if type(report.get('started_unix_ms')) is not int or not 0 <= report['started_unix_ms'] < 2**64:
         raise InvalidReport('invalid timestamp')
     endpoints = report.get('endpoints')
     if not isinstance(endpoints, list) or not 1 <= len(endpoints) <= 6:
@@ -63,7 +81,7 @@ def load(path):
         if any(type(value) is not str for value in key[:3]) or type(key[3]) is not int or key not in HOSTS or key in selected:
             raise InvalidReport('unexpected or duplicate endpoint')
         values = {}
-        for check in CHECKS:
+        for check in (CHECKS[:5] if extended else CHECKS):
             obj = item.get(check)
             if not isinstance(obj, dict):
                 raise InvalidReport('missing check '+check)
@@ -78,6 +96,33 @@ def load(path):
                 if code is not None and (type(code) is not int or not 200 <= code <= 599):
                     raise InvalidReport('invalid HTTP status')
                 values[check+'.http_status'] = code
+        if extended:
+            ext = item.get('extended')
+            if not isinstance(ext, dict):
+                raise InvalidReport('missing extended checks')
+            expected = dict(zip(('kind', 'method', 'path', 'media_type'), PUBLIC[key[2]]))
+            if ext.get('public_probe') != expected:
+                raise InvalidReport('unexpected public check definition')
+            for name in EXTENDED_CHECKS:
+                obj = ext.get(name)
+                if not isinstance(obj, dict):
+                    raise InvalidReport('missing extended result')
+                status, verified, code = (obj.get(k) for k in ('status', 'transport_verified', 'http_status'))
+                if type(status) is not str or status not in EXTENDED_STATUSES or type(verified) is not bool:
+                    raise InvalidReport('invalid extended status')
+                if code is not None and (type(code) is not int or not 200 <= code <= 599):
+                    raise InvalidReport('invalid extended HTTP status')
+                if verified != (code is not None):
+                    raise InvalidReport('inconsistent transport verification')
+                if name.startswith('public_') and expected['method'] == 'unsupported' and status != 'unsupported':
+                    raise InvalidReport('unsupported public probe reported as tested')
+                if status in ('ok', 'http_error', 'unexpected_response') and not verified:
+                    raise InvalidReport('HTTP result without verified transport')
+                if status == 'ok' and not 200 <= code < 300:
+                    raise InvalidReport('success with non-successful HTTP status')
+                values[name+'.status'] = status
+                values[name+'.transport_verified'] = verified
+                values[name+'.http_status'] = code
         selected[key] = values
     return report, selected
 

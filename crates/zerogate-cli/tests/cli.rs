@@ -304,7 +304,6 @@ fn https_plan_does_not_launch_curl_or_access_network() {
     assert_eq!(x.status.code(), Some(2));
 }
 
-
 #[test]
 fn bidirectional_dns_plan_is_explicit_and_offline() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -348,4 +347,36 @@ fn non_elevated_run_fails_before_driver_file_access() {
     assert_eq!(result.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&result.stderr).contains("Run as administrator"));
     assert!(result.stdout.is_empty());
+}
+
+#[test]
+fn extended_probe_plan_is_offline_and_requires_https() {
+    let result = command()
+        .args(["probe", "plan", "--service", "all", "--extended", "on"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    let result = command()
+        .args([
+            "probe",
+            "plan",
+            "--service",
+            "all",
+            "--https",
+            "on",
+            "--extended",
+            "on",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(v["schema_version"], 3);
+    assert_eq!(v["network_profile"], "system-route-extended-v1");
+    assert_eq!(v["network_accessed"], false);
+    assert_eq!(v["http3"]["fallback"], false);
+    assert_eq!(v["public_checks"].as_array().unwrap().len(), 6);
+    assert_eq!(v["public_checks"][3]["method"], "unsupported");
+    assert_eq!(v["public_checks"][5]["method"], "unsupported");
 }

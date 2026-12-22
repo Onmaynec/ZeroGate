@@ -190,9 +190,9 @@ impl Config {
         if self.bidirectional_observe
             && (self.mode != RunMode::Observe
                 || !self.applications.is_empty()
-                || self.targets().any(|t| {
-                    t.port != 53 && (t.port != 443 || t.transport != Transport::Udp)
-                }))
+                || self
+                    .targets()
+                    .any(|t| t.port != 53 && (t.port != 443 || t.transport != Transport::Udp)))
         {
             return Err(
                 "bidirectional_observe requires Observe, no application scope, and DNS/53 or UDP/443 targets"
@@ -1334,10 +1334,7 @@ mod tests {
             };
             let stats = pump(&mut m, &c, || false).unwrap();
             assert_eq!(stats.protocols.quic_initial, 1);
-            assert_eq!(
-                stats.directional.unwrap().inbound_protocols.quic_initial,
-                1
-            );
+            assert_eq!(stats.directional.unwrap().inbound_protocols.quic_initial, 1);
         }
     }
 
@@ -1380,7 +1377,7 @@ mod tests {
                 input: VecDeque::from([
                     out(2, 9, &[]),
                     incoming(16, 10, &response), // unanchored; must not count
-                    incoming(18, 19, &[]), // SYN+ACK anchors inbound sequence space
+                    incoming(18, 19, &[]),       // SYN+ACK anchors inbound sequence space
                     out(16, 10, &query),
                     incoming(16, 20, &response[..1]),
                     incoming(16, 21, &response[1..]),
