@@ -60,7 +60,7 @@ def load(path):
             raise InvalidReport('invalid endpoint')
         e = item['endpoint']
         key = (e.get('service'), e.get('component'), e.get('host'), e.get('port'))
-        if key not in HOSTS or key in selected:
+        if any(type(value) is not str for value in key[:3]) or type(key[3]) is not int or key not in HOSTS or key in selected:
             raise InvalidReport('unexpected or duplicate endpoint')
         values = {}
         for check in CHECKS:
@@ -70,7 +70,7 @@ def load(path):
             fields = ('tls', 'http_head') if check.startswith('https_') else ('status',)
             for field in fields:
                 value = obj.get(field)
-                if value not in STATUSES:
+                if type(value) is not str or value not in STATUSES:
                     raise InvalidReport('invalid status for '+check)
                 values[check+'.'+field] = value
             if check.startswith('https_'):
