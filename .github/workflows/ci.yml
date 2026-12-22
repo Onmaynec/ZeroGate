@@ -15,6 +15,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Offline probe report comparison tests
+        run: python -m unittest discover -s tests -p test_compare_probes.py -v
       - run: rustup show
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -69,7 +71,7 @@ jobs:
           $Version = ((& ./target/x86_64-pc-windows-msvc/release/zerogate.exe --version) -replace '^ZeroGate ', '').Trim()
           New-Item -ItemType Directory -Path dist/ZeroGate/scripts,dist/ZeroGate/profiles -Force | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/zerogate.exe,README.md,LICENSE,THIRD_PARTY_NOTICES.md,CHANGELOG.md -Destination dist/ZeroGate
-          Copy-Item scripts/prepare-driver.ps1,scripts/research-etw.ps1,scripts/research-hold-server.py,scripts/research-hold-client.ps1 -Destination dist/ZeroGate/scripts
+          Copy-Item scripts/prepare-driver.ps1,scripts/research-etw.ps1,scripts/research-hold-server.py,scripts/research-hold-client.ps1,scripts/compare-probes.py -Destination dist/ZeroGate/scripts
           Copy-Item target/research/zerogate-etw-header.exe -Destination dist/ZeroGate
           Copy-Item profiles/* -Recurse -Destination dist/ZeroGate/profiles
           Copy-Item docs -Recurse -Destination dist/ZeroGate
