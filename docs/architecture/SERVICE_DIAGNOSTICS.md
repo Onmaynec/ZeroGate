@@ -37,3 +37,15 @@ CI использует синтетические результаты и ло�
 Schema 2 заменяет прежнее поле tls на https_ipv4/https_ipv6 с tls, http_head, http_status, elapsed_ms; http_api остаётся not_tested. TLS ok только после успешного curl и валидного конечного HTTP-кода 200..599. 4xx/5xx — http_error, не доступность функции. При неоднозначном сбое TLS indeterminate, HTTP skipped; timeout не определяет точную фазу. Отсутствие адреса семейства не считается отказом другого. all_endpoints_https_responded=null в TCP-only режиме; иначе true при хотя бы одном аутентифицированном ответе для каждого endpoint. Сравнивайте только одинаковые profile, endpoint, timeout и версию схемы; отдельный compare CLI пока отсутствует. Не тестируются воспроизведение, сообщения, API с авторизацией, QUIC. Реальные HTTPS-испытания ещё не выполнены.
 
 Справка curl: https://curl.se/docs/manpage.html и https://curl.se/libcurl/c/libcurl-errors.html .
+
+
+## Offline comparison of probe reports (FR-009 increment)
+
+Run probes only when explicitly requested, on the same network profile, service selection, timeout, and core version. Save two `probe run --json` outputs locally (for example `before.json` and `after.json`), then compare without network access:
+
+```powershell
+python scripts/compare-probes.py before.json after.json
+python -m unittest discover -s tests -p test_compare_probes.py -v
+```
+
+This auxiliary Python 3 standard-library tool requires matching schema v2, core version, profile, HTTPS mode, timeout and exact endpoint set. Its bounded input validator accepts only the six fixed probe endpoints and documented status values; output includes endpoint host/component and changed statuses or HTTP codes, not addresses, payload, tokens, paths or HTTP bodies. Exit 0 means **comparable reports**, even if a status changed; exit 2 means invalid report; exit 3 means incomparable report metadata. It does **not** infer functional service availability, blocked/unblocked state, or success from HTTP 4xx/5xx, missing IPv6, or untested probes. Do not publish raw probe reports without reviewing them for privacy. This is offline comparison only, not completion of FR-009 live or functional acceptance.
