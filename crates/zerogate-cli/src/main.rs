@@ -233,30 +233,45 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             if args[1] == "plan" {
                 let mut plan = json!({"schema_version":if extended {3} else {2},"version":VERSION,"network_profile":connectivity::profile(https,extended),"timeout_ms":budget.as_millis() as u64,"endpoints":endpoints,"checks":if https {vec!["system_resolution","tcp_ipv4","tcp_ipv6","https_ipv4","https_ipv6"]} else {vec!["system_resolution","tcp_ipv4","tcp_ipv6"]},"not_tested":if https {vec!["http_api","quic","user_function"]} else {vec!["tls","http_api","quic","user_function"]},"https_enabled":https,"network_accessed":false,"driver_loaded_by_probe":false});
                 if extended {
-                    plan["checks"] = json!(["system_resolution", "tcp_ipv4", "tcp_ipv6", "https_ipv4", "https_ipv6", "public_ipv4", "public_ipv6", "http3_ipv4", "http3_ipv6"]);
-                    plan["not_tested"] = json!(["authenticated_functions", "end_to_end_application"]);
-                    plan["public_checks"] = json!(endpoints.iter().copied().map(connectivity::public_probe).collect::<Vec<_>>());
+                    plan["checks"] = json!([
+                        "system_resolution",
+                        "tcp_ipv4",
+                        "tcp_ipv6",
+                        "https_ipv4",
+                        "https_ipv6",
+                        "public_ipv4",
+                        "public_ipv6",
+                        "http3_ipv4",
+                        "http3_ipv6"
+                    ]);
+                    plan["not_tested"] =
+                        json!(["authenticated_functions", "end_to_end_application"]);
+                    plan["public_checks"] = json!(endpoints
+                        .iter()
+                        .copied()
+                        .map(connectivity::public_probe)
+                        .collect::<Vec<_>>());
                     plan["http3"] = json!({"method":"HEAD","path":"/","fallback":false});
                 }
-                emit(
-                    o.json,
-                    plan,
-                    || {
-                        println!("План без сетевых запросов:");
-                        for e in &endpoints {
-                            println!("{} {} {}:{}", e.service, e.component, e.host, e.port);
+                emit(o.json, plan, || {
+                    println!("План без сетевых запросов:");
+                    for e in &endpoints {
+                        println!("{} {} {}:{}", e.service, e.component, e.host, e.port);
+                    }
+                    println!("Системный resolver и TCP IPv4/IPv6; HTTPS HEAD: {https}.");
+                    if extended {
+                        for endpoint in &endpoints {
+                            println!(
+                                "{}: {:?}",
+                                endpoint.host,
+                                connectivity::public_probe(*endpoint)
+                            );
                         }
-                        println!("Системный resolver и TCP IPv4/IPv6; HTTPS HEAD: {https}.");
-                        if extended {
-                            for endpoint in &endpoints {
-                                println!("{}: {:?}", endpoint.host, connectivity::public_probe(*endpoint));
-                            }
-                            println!("HTTP/3 HEAD /: no TCP fallback. Authenticated functions are not tested.");
-                        } else {
-                            println!("HTTP API, QUIC и функции сервисов не проверяются.");
-                        }
-                    },
-                );
+                        println!("HTTP/3 HEAD /: no TCP fallback. Authenticated functions are not tested.");
+                    } else {
+                        println!("HTTP API, QUIC и функции сервисов не проверяются.");
+                    }
+                });
                 return Ok(0);
             }
             let report = connectivity::run(&endpoints, budget, VERSION, https, extended);
@@ -301,7 +316,9 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                             );
                         }
                     }
-                    println!("These are endpoint observations, not proof of service functionality.");
+                    println!(
+                        "These are endpoint observations, not proof of service functionality."
+                    );
                 } else {
                     println!("HTTP API, QUIC и функции сервисов не проверены.");
                 }

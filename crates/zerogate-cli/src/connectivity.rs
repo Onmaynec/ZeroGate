@@ -837,8 +837,12 @@ mod tests {
         assert!(!args.contains(&"--location".into()));
         assert!(args.contains(&"--head".into()));
         assert_eq!(args[0], "--disable");
-        assert!(public_probe(endpoints("discord").unwrap()[1]).path.is_none());
-        assert!(public_probe(endpoints("telegram").unwrap()[1]).path.is_none());
+        assert!(public_probe(endpoints("discord").unwrap()[1])
+            .path
+            .is_none());
+        assert!(public_probe(endpoints("telegram").unwrap()[1])
+            .path
+            .is_none());
     }
 
     #[test]
