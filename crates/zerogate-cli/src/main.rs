@@ -349,8 +349,9 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let live_allowed = strategy.as_ref().is_none_or(|s| s.live_allowed());
             emit(
                 o.json,
-                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"process_scope_enabled":process_scope_enabled,"process_flow_filter":process_flow_filter,"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence,"independent_source":if c.independent_evidence {Some("ip_helper_ipv4_tcp_snapshot")} else {None},"process_socket_filter":process_socket_filter,"application_targets":application_targets,"unknown_process_policy":"direct","driver_loaded":false}),
+                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"capture_visibility":c.capture_visibility(),"bidirectional_observe":c.bidirectional_observe,"process_scope_enabled":process_scope_enabled,"process_flow_filter":process_flow_filter,"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence,"independent_source":if c.independent_evidence {Some("ip_helper_ipv4_tcp_snapshot")} else {None},"process_socket_filter":process_socket_filter,"application_targets":application_targets,"unknown_process_policy":"direct","driver_loaded":false}),
                 || {
+                    println!("Capture visibility: {}", c.capture_visibility());
                     if c.independent_evidence {
                         println!("Independent evidence: IP Helper IPv4 TCP (diagnostic only)");
                     }
@@ -448,6 +449,12 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                     "Живой перехват доступен только на Windows x64",
                 ));
             }
+            if !zerogate_windivert::is_elevated().map_err(|e| CliError::new(5, e.to_string()))? {
+                return Err(CliError::new(
+                    5,
+                    "WinDivert requires an elevated terminal (Run as administrator)",
+                ));
+            }
             zerogate_windivert::verify_driver_dir(&dir)
                 .map_err(|e| CliError::new(5, e.to_string()))?;
             eprintln!(
@@ -460,7 +467,7 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 zerogate_windivert::run(&c, &dir).map_err(|e| CliError::new(10, e.to_string()))?;
             emit(
                 o.json,
-                json!({"schema_version":1,"version":VERSION,"mode":c.mode,"research_profile":{"seconds":c.seconds,"target_count":c.targets().count(),"application_count":c.applications.len(),"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence},"status":"stopped","strategy":strategy.as_ref().map(|s|&s.id),"stats":s}),
+                json!({"schema_version":1,"version":VERSION,"mode":c.mode,"research_profile":{"seconds":c.seconds,"target_count":c.targets().count(),"application_count":c.applications.len(),"capture_visibility":c.capture_visibility(),"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence},"status":"stopped","strategy":strategy.as_ref().map(|s|&s.id),"stats":s}),
                 || {
                     println!("Перехват остановлен. Пакеты: {}; байты: {}; отправлено: {}; разобрано: {}; не разобрано: {}; активные потоки: {}; лимит потоков: {}",s.packets,s.bytes,s.forwarded,s.parsed,s.unparsed,s.active_flows,s.flow_limit_hits);
                     println!("HTTP: {}; TLS ClientHello: {}; DNS: запросы {}, ответы {}, ошибки {}, truncated {}; QUIC: кандидаты {}, Initial {}, 0-RTT {}, Handshake {}, Retry {}, VN {}; вне области: {}; остановка: {:?}",s.protocols.http_requests,s.protocols.tls_client_hellos,s.protocols.dns_queries,s.protocols.dns_responses,s.protocols.dns_errors,s.protocols.dns_truncated,s.protocols.quic_candidates,s.protocols.quic_initial,s.protocols.quic_zero_rtt,s.protocols.quic_handshake,s.protocols.quic_retry,s.protocols.quic_version_negotiation,s.out_of_scope,s.stop_reason);
@@ -475,6 +482,24 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                         s.app_scope_excluded,
                         s.app_scope_unknown
                     );
+                    println!("Capture visibility: {}; protocol counters above are outbound-only.", c.capture_visibility());
+                    if let Some(d) = &s.directional {
+                        println!(
+                            "Captured: outbound {}; inbound {}; unknown direction {}; inbound DNS queries {}; responses {}; QUIC candidates {}",
+                            d.outbound_packets,
+                            d.inbound_packets,
+                            d.unknown_direction_packets,
+                            d.inbound_protocols.dns_queries,
+                            d.inbound_protocols.dns_responses,
+                            d.inbound_protocols.quic_candidates
+                        );
+                        if let Some(r) = &d.inbound_reassembly {
+                            println!(
+                                "Inbound DNS/TCP: queries {}; responses {}; malformed {}; partial FIN {}",
+                                r.dns_tcp_queries, r.dns_tcp_responses, r.dns_tcp_malformed, r.dns_tcp_partial_fin
+                            );
+                        }
+                    }
                     if let Some(r) = &s.reassembly {
                         println!(
                             "TCP-префиксы: HTTP {}; TLS {}; конфликты {}; лимит потоков {}",

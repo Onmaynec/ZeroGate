@@ -56,15 +56,26 @@ jobs:
         run: |
           $Script = (Resolve-Path ./scripts/prepare-driver.ps1).Path
           Push-Location $env:RUNNER_TEMP
-          try { & $Script } finally { Pop-Location }
-          ./target/x86_64-pc-windows-msvc/release/zerogate.exe doctor --driver-dir ./driver --json
+          try {
+            & powershell.exe -NoProfile -NonInteractive -File $Script
+            if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell 5.1 preparation failed' }
+          } finally { Pop-Location }
+          $Doctor = & ./target/x86_64-pc-windows-msvc/release/zerogate.exe doctor --driver-dir ./driver --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Report = $Doctor | ConvertFrom-Json
+          if ($Report.is_elevated -isnot [bool] -or -not $Report.driver_files_verified -or $Report.live_driver_tested -ne $false) {
+            throw 'Invalid offline doctor report'
+          }
       - name: Проверка официальных файлов WinDivert без запуска драйвера
         shell: pwsh
         run: |
           ./scripts/prepare-driver.ps1 -Destination "$env:RUNNER_TEMP\ZeroGateDriver"
-          ./target/x86_64-pc-windows-msvc/release/zerogate.exe doctor --driver-dir "$env:RUNNER_TEMP\ZeroGateDriver" --json
+          $Doctor = & ./target/x86_64-pc-windows-msvc/release/zerogate.exe doctor --driver-dir "$env:RUNNER_TEMP\ZeroGateDriver" --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Report = $Doctor | ConvertFrom-Json
+          if ($Report.is_elevated -isnot [bool] -or -not $Report.driver_files_verified -or $Report.live_driver_tested -ne $false) {
+            throw 'Invalid offline doctor report'
+          }
       - name: Portable ZIP (без стороннего драйвера)
         shell: pwsh
         run: |

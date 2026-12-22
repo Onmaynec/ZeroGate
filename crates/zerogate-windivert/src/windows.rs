@@ -20,9 +20,9 @@ use zerogate_core::{pump, Config, FlowDiagnostics, RunMode, SocketDiagnostics, S
 use zerogate_packet::{FlowKey, Transport as PacketTransport};
 use zerogate_platform::{
     compare_independent, normalize_executable_path, BackendError, EstablishOutcome,
-    EvidenceVerdict, FlowLookup, IndependentObservation, PacketBackend, ParentRelation,
-    ProcessFlowTable, ProcessIdentity, Received, SocketComparison, SocketEvidenceTable,
-    SystemEvidence,
+    EvidenceVerdict, FlowLookup, IndependentObservation, PacketBackend, PacketDirection,
+    ParentRelation, ProcessFlowTable, ProcessIdentity, Received, SocketComparison,
+    SocketEvidenceTable, SystemEvidence,
 };
 
 type Handle = *mut c_void;
@@ -427,6 +427,19 @@ fn flow_ip(raw: &[u8]) -> Option<std::net::IpAddr> {
             .map(std::net::IpAddr::V4)
             .unwrap_or(std::net::IpAddr::V6(ipv6)),
     )
+}
+
+fn network_packet_direction(address: &Address) -> PacketDirection {
+    // NETWORK layer/event = 0; loopback and impostor addresses must not
+    // contribute to this diagnostic (even if a filter is misconfigured).
+    if address.flags & 0xffff != 0 || address.flags & ((1 << 18) | (1 << 19)) != 0 {
+        return PacketDirection::Unknown;
+    }
+    if address.flags & (1 << 17) != 0 {
+        PacketDirection::Outbound
+    } else {
+        PacketDirection::Inbound
+    }
 }
 
 fn flow_key_from_address(address: &Address) -> Option<(u64, u64, u32, FlowKey)> {
@@ -1220,6 +1233,11 @@ impl PacketBackend for Native {
         }
         self.receive_error(code)
     }
+    fn packet_direction(&self) -> PacketDirection {
+        self.last
+            .as_ref()
+            .map_or(PacketDirection::Unknown, network_packet_direction)
+    }
     fn process_identity(&mut self, flow: FlowKey) -> Option<ProcessIdentity> {
         self.flow_monitor.as_ref()?.identity_for_flow(flow)
     }
@@ -1343,6 +1361,24 @@ pub fn run(config: &Config, dir: &Path) -> Result<Stats, BackendError> {
 #[cfg(test)]
 mod process_flow_tests {
     use super::*;
+
+    #[test]
+    fn network_direction_requires_network_packet_metadata() {
+        let mut address = Address {
+            stamp: 0,
+            flags: 0,
+            reserved: 0,
+            details: [0; 64],
+        };
+        assert_eq!(network_packet_direction(&address), PacketDirection::Inbound);
+        address.flags = 1 << 17;
+        assert_eq!(network_packet_direction(&address), PacketDirection::Outbound);
+        for flags in [2, 1 << 8, 1 << 18, 1 << 19] {
+            address.flags = flags;
+            assert_eq!(network_packet_direction(&address), PacketDirection::Unknown);
+        }
+    }
+
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     fn write_host_order_ipv6(target: &mut [u8], offset: usize, address: Ipv6Addr) {
