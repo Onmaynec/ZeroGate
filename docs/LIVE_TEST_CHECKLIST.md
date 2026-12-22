@@ -92,3 +92,74 @@ Alpha.13 physical tests deferred. Use the same long-lived local fixture and two 
 ## Alpha.15 cumulative acceptance
 
 Alpha.13–14 physical tests deferred. Retest long-lived fixture and readiness metrics on alpha.15, run manifest inventory, optional isolated ETL inventory with trusted locally built `-HeaderTool target\\research\\zerogate-etw-header.exe`, compare schema reports. Confirm header report does not imply loss-free capture. CI builds helper and checks malformed file rejection; positive ETL header read and clock/loss assessment require physical test. Keep FR-007 open.
+
+### FR-008 / FR-009 / PowerShell follow-up
+
+- On Windows 10 and Windows 11, record the exact build/commit, OS build,
+  verified driver hashes and mode. Use documentation placeholders only in examples;
+  replace them with controlled fixture addresses for the actual test.
+- For FR-008, run direct traffic against your own DNS fixture first, then the
+  opt-in Observe profile. Exercise UDP queries and responses, TCP framed messages
+  split across segments, and IPv4/IPv6. Check outbound and inbound counts separately;
+  unknown direction or missing anchors must not be counted as complete sessions.
+  Check that incoming observations are never mixed into the outbound metrics.
+  Observe must report zero forwarded. Run the existing outbound-only Passthrough
+  profile separately and compare application-level success/data to the direct baseline.
+- For #12, launch `powershell.exe -NoProfile -File <portable>/scripts/prepare-driver.ps1`
+  from a different working directory without Destination, then use PowerShell 7
+  with an explicit destination. Verify official file hashes and the offline
+  `doctor --json` report. Run the CLI once without administrator rights: it must
+  reject before accessing the driver files or opening a handle. Do not disable
+  OS protection. Hosted runner checks are not a user's Windows rerun.
+- Record failures and unexecuted scenarios as such. Do not include local paths,
+  addresses, PIDs, packet contents, or account data. Do not close #1, #3, #5 or
+  #12 solely from CI results.
+
+### Reproducible private-network fixture (FR-007/FR-008)
+
+Use an independently controlled server and the Windows desktop under test.
+The portable package includes `scripts/acceptance-fixture.py` (Python 3,
+standard library only). It handles only exact deterministic synthetic
+messages, uses finite counts and timeouts, and rejects arbitrary or public
+addresses. Do not expose it outside your authorized isolated network.
+The placeholder private address below must be replaced with the **server's**
+actual private address. For IPv6 use a private ULA address and repeat every case.
+
+Start a fresh server before each phase, then run the client from a separate
+machine (no loopback in WinDivert acceptance):
+
+```powershell
+# Server (in a separate terminal on the authorized test host):
+python scripts/acceptance-fixture.py server --address 192.168.50.10 --port 53530 --transport tcp --mode echo --count 10 --seconds 30
+# Windows under test:
+python scripts/acceptance-fixture.py client --address 192.168.50.10 --port 53530 --transport tcp --mode echo --count 10
+```
+
+Repeat with `--transport udp`. For DNS, use `--mode dns --port 53`
+on a dedicated host whose port 53 is free. In TCP mode the client uses two
+DNS messages per connection and splits each length prefix across writes;
+TCP is free to combine writes, so this does not guarantee packet segmentation.
+DNS replies are synthetically generated, with a fixed question and no RDATA.
+The fixture is not a resolver and never sends to a public endpoint.
+
+For every transport/family, save both reports for direct, Observe, and direct
+Passthrough separately. Each report must show pass=true, all expected messages
+verified, zero errors/duplicates, and identical synthetic_sha256 across the
+three phases and both roles. Choose the exact target address/port/transport
+in the ZeroGate profile, verify the plan, and start Observe for at most
+30 seconds before running the client. Run the bidirectional option only in
+Observe for DNS; do not enable it for Passthrough. Check direction-specific
+DNS query/response counters against the known messages. For echo on port
+53530 use the existing outbound-only profile. Compare an out-of-scope
+fixture on a separate port. Repeat at least three times per required matrix
+cell. For process scope use independent clients with verified distinct EXE
+paths, and retain the previous long-lived two-process and browser tests.
+A shared Python executable cannot demonstrate matched/excluded attribution
+for different scripts.
+
+The fixture reports no IP, PID, path or payload. Aggregate results are not
+packet-loss proof: TCP retransmission or packets after the finite server
+exits may be invisible. Compare driver counters and baseline, and verify
+out-of-scope traffic, lifecycle, bursts, shared sockets, sleep/resume and
+interface changes independently. These loopback tests in CI validate the
+fixture only, never Windows driver acceptance or QUIC transport.

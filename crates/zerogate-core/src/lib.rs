@@ -10,7 +10,8 @@ use std::{
 };
 use zerogate_packet::{parse, FlowKey, MAX_PACKET_SIZE};
 use zerogate_platform::{
-    normalize_executable_path, BackendError, Mode, PacketBackend, ProcessIdentity, Received,
+    normalize_executable_path, BackendError, Mode, PacketBackend, PacketDirection, ProcessIdentity,
+    Received,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -77,17 +78,18 @@ impl ScopeTarget {
                     | (Transport::Udp, zerogate_packet::Transport::Udp)
             )
     }
-    fn clause(self) -> String {
-        let (family, field) = match self.target {
-            IpAddr::V4(_) => ("ip", "ip.DstAddr"),
-            IpAddr::V6(_) => ("ipv6", "ipv6.DstAddr"),
+    fn clause(self, inbound: bool) -> String {
+        let family = match self.target {
+            IpAddr::V4(_) => "ip",
+            IpAddr::V6(_) => "ipv6",
         };
-        let (proto, port) = match self.transport {
-            Transport::Tcp => ("tcp", "tcp.DstPort"),
-            Transport::Udp => ("udp", "udp.DstPort"),
+        let proto = match self.transport {
+            Transport::Tcp => "tcp",
+            Transport::Udp => "udp",
         };
+        let side = if inbound { "Src" } else { "Dst" };
         format!(
-            "{family} and {proto} and {field} == {} and {port} == {}",
+            "{family} and {proto} and {family}.{side}Addr == {} and {proto}.{side}Port == {}",
             self.target, self.port
         )
     }
@@ -116,6 +118,9 @@ pub struct Config {
     /// Диагностика начального TCP-префикса в оперативной памяти.
     #[serde(default)]
     pub tcp_reassembly: bool,
+    /// Read-only, explicitly opted-in coverage of both directions (FR-008).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bidirectional_observe: bool,
     /// Opt-in read-only TCP SOCKET evidence; never changes attribution.
     #[serde(default)]
     pub socket_evidence: bool,
@@ -126,6 +131,10 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applications: Vec<ApplicationTarget>,
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl Config {
     pub fn new(
         target: IpAddr,
@@ -145,6 +154,7 @@ impl Config {
             flow_timeout_seconds: 60,
             additional_targets: Vec::new(),
             tcp_reassembly: false,
+            bidirectional_observe: false,
             socket_evidence: false,
             independent_evidence: false,
             applications: Vec::new(),
@@ -177,6 +187,18 @@ impl Config {
             return Err("Не более 32 приложений в allowlist".into());
         }
         self.compile_application_scope()?;
+        if self.bidirectional_observe
+            && (self.mode != RunMode::Observe
+                || !self.applications.is_empty()
+                || self
+                    .targets()
+                    .any(|t| t.port != 53 && (t.port != 443 || t.transport != Transport::Udp)))
+        {
+            return Err(
+                "bidirectional_observe requires Observe, no application scope, and DNS/53 or UDP/443 targets"
+                    .into(),
+            );
+        }
         if self.socket_evidence
             && (self.applications.is_empty()
                 || !self.targets().any(|t| t.transport == Transport::Tcp))
@@ -220,6 +242,24 @@ impl Config {
     pub fn matches_flow(&self, key: FlowKey) -> bool {
         self.targets().any(|t| t.matches(key))
     }
+    fn matches_inbound_flow(&self, key: FlowKey) -> bool {
+        self.matches_flow(FlowKey {
+            source: key.destination,
+            destination: key.source,
+            source_port: key.destination_port,
+            destination_port: key.source_port,
+            transport: key.transport,
+        })
+    }
+
+    pub fn capture_visibility(&self) -> &'static str {
+        if self.bidirectional_observe {
+            "bidirectional_partial"
+        } else {
+            "outbound_only"
+        }
+    }
+
     fn compile_application_scope(&self) -> Result<HashSet<String>, String> {
         if self.applications.len() > 32 {
             return Err("Не более 32 приложений в allowlist".into());
@@ -288,16 +328,29 @@ impl Config {
     /// Каждая цель — неделимая тройка IP, порт и транспорт.
     pub fn filter(&self) -> Result<String, String> {
         self.validate()?;
+        if self.bidirectional_observe {
+            let clauses = |inbound| {
+                self.targets()
+                    .map(|t| format!("({})", t.clause(inbound)))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            };
+            return Ok(format!(
+                "!loopback and !impostor and ((outbound and ({})) or (inbound and ({})))",
+                clauses(false),
+                clauses(true)
+            ));
+        }
         let prefix = "outbound and !loopback and !impostor and ";
         if self.additional_targets.is_empty() {
             return Ok(format!(
                 "{prefix}{}",
-                self.targets().next().unwrap().clause()
+                self.targets().next().unwrap().clause(false)
             ));
         }
         let clauses = self
             .targets()
-            .map(|t| format!("({})", t.clause()))
+            .map(|t| format!("({})", t.clause(false)))
             .collect::<Vec<_>>()
             .join(" or ");
         Ok(format!("{prefix}({clauses})"))
@@ -556,6 +609,16 @@ pub struct IndependentDiagnostics {
     pub sampler_elapsed_ms: u64,
 }
 
+/// Captured packets are directional observations, never full sessions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DirectionalStats {
+    pub outbound_packets: u64,
+    pub inbound_packets: u64,
+    pub unknown_direction_packets: u64,
+    pub inbound_protocols: ProtocolStats,
+    pub inbound_reassembly: Option<zerogate_stream::StreamStats>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Stats {
     pub packets: u64,
@@ -577,6 +640,8 @@ pub struct Stats {
     pub stop_reason: StopReason,
     pub drain_packets: u64,
     pub reassembly: Option<zerogate_stream::StreamStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directional: Option<DirectionalStats>,
 }
 
 /// Прозрачная передача выполняется ДО разбора: ошибка парсера не уничтожает пакет.
@@ -603,7 +668,17 @@ pub fn pump<B: PacketBackend>(
             started,
         )
     });
+    // Use independent directional prefix tables: a SYN/sequence in one
+    // direction must never anchor or extend the opposite direction.
+    let mut inbound_streams = (config.bidirectional_observe && config.tcp_reassembly).then(|| {
+        zerogate_stream::StreamTable::new(
+            config.max_flows,
+            Duration::from_secs(config.flow_timeout_seconds.into()),
+            started,
+        )
+    });
     let mut stats = Stats {
+        directional: config.bidirectional_observe.then(DirectionalStats::default),
         application_scope_enabled: !application_scope.is_empty(),
         ..Stats::default()
     };
@@ -636,6 +711,9 @@ pub fn pump<B: PacketBackend>(
                     if let Some(streams) = streams.as_mut() {
                         streams.prune(Instant::now());
                     }
+                    if let Some(streams) = inbound_streams.as_mut() {
+                        streams.prune(Instant::now());
+                    }
                     if drain_started.is_some() {
                         return Err(BackendError(
                             "Backend не завершил приём после остановки".into(),
@@ -661,9 +739,47 @@ pub fn pump<B: PacketBackend>(
                     }
                     stats.packets = stats.packets.saturating_add(1);
                     stats.bytes = stats.bytes.saturating_add(len as u64);
+                    let inbound = if let Some(directional) = stats.directional.as_mut() {
+                        match backend.packet_direction() {
+                            PacketDirection::Outbound => {
+                                directional.outbound_packets =
+                                    directional.outbound_packets.saturating_add(1);
+                                false
+                            }
+                            PacketDirection::Inbound => {
+                                directional.inbound_packets =
+                                    directional.inbound_packets.saturating_add(1);
+                                true
+                            }
+                            PacketDirection::Unknown => {
+                                directional.unknown_direction_packets =
+                                    directional.unknown_direction_packets.saturating_add(1);
+                                continue;
+                            }
+                        }
+                    } else {
+                        false
+                    };
                     match parse(packet) {
                         Ok(info) => {
                             stats.parsed = stats.parsed.saturating_add(1);
+                            if inbound {
+                                if !config.matches_inbound_flow(info.flow) {
+                                    stats.out_of_scope = stats.out_of_scope.saturating_add(1);
+                                    continue;
+                                }
+                                if let Some(directional) = stats.directional.as_mut() {
+                                    directional
+                                        .inbound_protocols
+                                        .record(zerogate_protocol::inspect(&info, packet));
+                                }
+                                if let Some(streams) = inbound_streams.as_mut() {
+                                    streams.observe(&info, packet, Instant::now());
+                                }
+                                // Outbound process/flow and legacy protocol metrics
+                                // must never be populated with an inbound packet.
+                                continue;
+                            }
                             if !config.matches_flow(info.flow) {
                                 stats.out_of_scope = stats.out_of_scope.saturating_add(1);
                                 continue;
@@ -714,6 +830,10 @@ pub fn pump<B: PacketBackend>(
     if let Some(mut streams) = streams {
         streams.prune(Instant::now());
         stats.reassembly = Some(streams.stats());
+    }
+    if let (Some(mut streams), Some(directional)) = (inbound_streams, stats.directional.as_mut()) {
+        streams.prune(Instant::now());
+        directional.inbound_reassembly = Some(streams.stats());
     }
     Ok(stats)
 }
@@ -1024,6 +1144,256 @@ mod tests {
         packet[24..26].copy_from_slice(&((8 + dns.len()) as u16).to_be_bytes());
         packet[28..].copy_from_slice(&dns);
         packet
+    }
+
+    struct DirectionalFake {
+        input: VecDeque<(PacketDirection, Vec<u8>)>,
+        direction: PacketDirection,
+    }
+
+    impl PacketBackend for DirectionalFake {
+        fn receive(&mut self, buffer: &mut [u8]) -> Result<Received, BackendError> {
+            if let Some((direction, packet)) = self.input.pop_front() {
+                self.direction = direction;
+                buffer[..packet.len()].copy_from_slice(&packet);
+                Ok(Received::Packet(packet.len()))
+            } else {
+                Ok(Received::End)
+            }
+        }
+
+        fn packet_direction(&self) -> PacketDirection {
+            self.direction
+        }
+
+        fn forward(&mut self, _: &[u8]) -> Result<(), BackendError> {
+            panic!("bidirectional observation must never reinject")
+        }
+
+        fn stop_receiving(&mut self) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    fn directional_packet(
+        ipv6: bool,
+        tcp: bool,
+        inbound: bool,
+        flags: u8,
+        sequence: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let ip_len = if ipv6 { 40 } else { 20 };
+        let transport_len = if tcp { 20 } else { 8 };
+        let mut packet = vec![0; ip_len + transport_len + payload.len()];
+        let protocol = if tcp { 6 } else { 17 };
+        if ipv6 {
+            packet[0] = 0x60;
+            packet[4..6].copy_from_slice(&((transport_len + payload.len()) as u16).to_be_bytes());
+            packet[6] = protocol;
+            let remote = "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap();
+            let local = "2001:db8::2".parse::<std::net::Ipv6Addr>().unwrap();
+            let (src, dst) = if inbound {
+                (remote, local)
+            } else {
+                (local, remote)
+            };
+            packet[8..24].copy_from_slice(&src.octets());
+            packet[24..40].copy_from_slice(&dst.octets());
+        } else {
+            packet[0] = 0x45;
+            let total = packet.len() as u16;
+            packet[2..4].copy_from_slice(&total.to_be_bytes());
+            packet[9] = protocol;
+            let remote = [192, 0, 2, 1];
+            let local = [192, 0, 2, 2];
+            let (src, dst) = if inbound {
+                (remote, local)
+            } else {
+                (local, remote)
+            };
+            packet[12..16].copy_from_slice(&src);
+            packet[16..20].copy_from_slice(&dst);
+        }
+        let (src, dst) = if inbound {
+            (53u16, 53000u16)
+        } else {
+            (53000u16, 53u16)
+        };
+        packet[ip_len..ip_len + 2].copy_from_slice(&src.to_be_bytes());
+        packet[ip_len + 2..ip_len + 4].copy_from_slice(&dst.to_be_bytes());
+        if tcp {
+            packet[ip_len + 4..ip_len + 8].copy_from_slice(&sequence.to_be_bytes());
+            packet[ip_len + 12] = 0x50;
+            packet[ip_len + 13] = flags;
+        } else {
+            packet[ip_len + 4..ip_len + 6]
+                .copy_from_slice(&((transport_len + payload.len()) as u16).to_be_bytes());
+        }
+        packet[ip_len + transport_len..].copy_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn bidirectional_filter_is_opt_in_read_only_and_exact() {
+        let mut c = Config::new(
+            "192.0.2.1".parse().unwrap(),
+            53,
+            Transport::Tcp,
+            RunMode::Observe,
+            10,
+        );
+        c.additional_targets.push(ScopeTarget {
+            target: "2001:db8::1".parse().unwrap(),
+            port: 443,
+            transport: Transport::Udp,
+        });
+        assert_eq!(c.capture_visibility(), "outbound_only");
+        c.bidirectional_observe = true;
+        assert_eq!(c.capture_visibility(), "bidirectional_partial");
+        let filter = c.filter().unwrap();
+        assert!(filter.contains("outbound and"));
+        assert!(filter.contains("inbound and"));
+        assert!(filter.contains("ip.SrcAddr == 192.0.2.1 and tcp.SrcPort == 53"));
+        assert!(filter.contains("ipv6.DstAddr == 2001:db8::1 and udp.DstPort == 443"));
+        assert!(filter.contains("!loopback and !impostor"));
+        c.mode = RunMode::Passthrough;
+        assert!(c.validate().is_err());
+        c.mode = RunMode::Observe;
+        c.applications.push(ApplicationTarget {
+            executable: r"C:\Apps\fixture.exe".into(),
+        });
+        assert!(c.validate().is_err());
+        c.applications.clear();
+        c.port = 853;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn bidirectional_dns_udp_keeps_ipv4_ipv6_directions_separate() {
+        use PacketDirection::{Inbound, Outbound, Unknown};
+        let query = dns_packet(0x0100);
+        let response = dns_packet(0x8180);
+        for ipv6 in [false, true] {
+            let target = if ipv6 { "2001:db8::1" } else { "192.0.2.1" };
+            let mut c = Config::new(
+                target.parse().unwrap(),
+                53,
+                Transport::Udp,
+                RunMode::Observe,
+                10,
+            );
+            c.bidirectional_observe = true;
+            let out = directional_packet(ipv6, false, false, 0, 0, &query[28..]);
+            let inc = directional_packet(ipv6, false, true, 0, 0, &response[28..]);
+            let mut m = DirectionalFake {
+                input: VecDeque::from([
+                    (Outbound, out.clone()),
+                    (Inbound, inc.clone()),
+                    (Unknown, inc),
+                    (Inbound, out), // wrong remote source, even with inbound metadata
+                ]),
+                direction: Unknown,
+            };
+            let stats = pump(&mut m, &c, || false).unwrap();
+            assert_eq!(stats.forwarded, 0);
+            assert_eq!(stats.out_of_scope, 1);
+            assert_eq!(stats.protocols.dns_queries, 1);
+            assert_eq!(stats.protocols.dns_responses, 0);
+            let d = stats.directional.unwrap();
+            assert_eq!(d.outbound_packets, 1);
+            assert_eq!(d.inbound_packets, 2);
+            assert_eq!(d.unknown_direction_packets, 1);
+            assert_eq!(d.inbound_protocols.dns_responses, 1);
+            assert_eq!(d.inbound_protocols.dns_queries, 0);
+        }
+    }
+
+    #[test]
+    fn bidirectional_quic_long_headers_are_directional() {
+        use PacketDirection::{Inbound, Outbound, Unknown};
+        let initial = [0xc0, 0, 0, 0, 1, 0, 0, 0, 1, 0x01];
+        for ipv6 in [false, true] {
+            let target = if ipv6 { "2001:db8::1" } else { "192.0.2.1" };
+            let mut c = Config::new(
+                target.parse().unwrap(),
+                443,
+                Transport::Udp,
+                RunMode::Observe,
+                10,
+            );
+            c.bidirectional_observe = true;
+            let mut out = directional_packet(ipv6, false, false, 0, 0, &initial);
+            let mut inc = directional_packet(ipv6, false, true, 0, 0, &initial);
+            let offset = if ipv6 { 40 } else { 20 };
+            out[offset + 2..offset + 4].copy_from_slice(&443u16.to_be_bytes());
+            inc[offset..offset + 2].copy_from_slice(&443u16.to_be_bytes());
+            let mut m = DirectionalFake {
+                input: VecDeque::from([(Outbound, out), (Inbound, inc)]),
+                direction: Unknown,
+            };
+            let stats = pump(&mut m, &c, || false).unwrap();
+            assert_eq!(stats.protocols.quic_initial, 1);
+            assert_eq!(stats.directional.unwrap().inbound_protocols.quic_initial, 1);
+        }
+    }
+
+    #[test]
+    fn bidirectional_dns_tcp_anchors_and_counts_each_direction_independently() {
+        use PacketDirection::{Inbound, Outbound, Unknown};
+        let frame = |flags| {
+            let udp = dns_packet(flags);
+            let data = &udp[28..];
+            let mut frame = (data.len() as u16).to_be_bytes().to_vec();
+            frame.extend_from_slice(data);
+            frame
+        };
+        let query = frame(0x0100);
+        let response = frame(0x8180);
+        for ipv6 in [false, true] {
+            let target = if ipv6 { "2001:db8::1" } else { "192.0.2.1" };
+            let mut c = Config::new(
+                target.parse().unwrap(),
+                53,
+                Transport::Tcp,
+                RunMode::Observe,
+                10,
+            );
+            c.bidirectional_observe = true;
+            c.tcp_reassembly = true;
+            let out = |flags, seq, bytes: &[u8]| {
+                (
+                    Outbound,
+                    directional_packet(ipv6, true, false, flags, seq, bytes),
+                )
+            };
+            let incoming = |flags, seq, bytes: &[u8]| {
+                (
+                    Inbound,
+                    directional_packet(ipv6, true, true, flags, seq, bytes),
+                )
+            };
+            let mut m = DirectionalFake {
+                input: VecDeque::from([
+                    out(2, 9, &[]),
+                    incoming(16, 10, &response), // unanchored; must not count
+                    incoming(18, 19, &[]),       // SYN+ACK anchors inbound sequence space
+                    out(16, 10, &query),
+                    incoming(16, 20, &response[..1]),
+                    incoming(16, 21, &response[1..]),
+                    incoming(16, 20, &response), // retransmission
+                ]),
+                direction: Unknown,
+            };
+            let stats = pump(&mut m, &c, || false).unwrap();
+            let outbound = stats.reassembly.unwrap();
+            assert_eq!(outbound.dns_tcp_queries, 1);
+            assert_eq!(outbound.dns_tcp_responses, 0);
+            let inbound = stats.directional.unwrap().inbound_reassembly.unwrap();
+            assert_eq!(inbound.unanchored_packets, 1);
+            assert_eq!(inbound.dns_tcp_queries, 0);
+            assert_eq!(inbound.dns_tcp_responses, 1);
+        }
     }
 
     #[test]

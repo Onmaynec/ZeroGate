@@ -1,4 +1,4 @@
-//! Explicit, bounded OS resolver / TCP / optional HTTPS diagnostics.
+//! Explicit, bounded OS resolver / TCP / optional HTTPS and HTTP/3 diagnostics.
 use serde::Serialize;
 use std::{
     io::{self, Read},
@@ -16,6 +16,7 @@ const MAX_ATTEMPTS: usize = 2;
 pub const DEFAULT_TIMEOUT_MS: u64 = 2000;
 pub const PROFILE: &str = "system-route-v1";
 pub const HTTPS_PROFILE: &str = "system-route-https-head-v1";
+pub const EXTENDED_PROFILE: &str = "system-route-extended-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Endpoint {
@@ -102,6 +103,10 @@ pub enum Status {
     CertificateError,
     HttpError,
     Indeterminate,
+    Unsupported,
+    QuicUnavailable,
+    UnexpectedResponse,
+    ResponseLimit,
 }
 
 #[derive(Debug, Serialize)]
@@ -137,9 +142,14 @@ pub struct EndpointReport {
     pub tcp_ipv6: Check,
     pub https_ipv4: HttpsCheck,
     pub https_ipv6: HttpsCheck,
-    pub http_api: Check,
-    pub quic: Check,
-    pub user_function: Check,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_api: Option<Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quic: Option<Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_function: Option<Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extended: Option<ExtendedReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,6 +165,8 @@ pub struct Report {
     pub all_endpoints_tcp_reachable: bool,
     pub all_endpoints_https_responded: Option<bool>,
     pub https_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_supported_public_checks_passed: Option<bool>,
     pub service_functionality_verified: bool,
     pub endpoints: Vec<EndpointReport>,
 }
@@ -299,6 +311,100 @@ pub fn https_enabled(value: Option<&str>) -> Result<bool, &'static str> {
     }
 }
 
+pub fn extended_enabled(value: Option<&str>, https: bool) -> Result<bool, &'static str> {
+    match value {
+        None | Some("off") => Ok(false),
+        Some("on") if https => Ok(true),
+        _ => Err("extended must be on or off; on requires --https on"),
+    }
+}
+
+pub fn profile(https: bool, extended: bool) -> &'static str {
+    if extended {
+        EXTENDED_PROFILE
+    } else if https {
+        HTTPS_PROFILE
+    } else {
+        PROFILE
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct PublicProbe {
+    kind: &'static str,
+    method: &'static str,
+    path: Option<&'static str>,
+    media_type: Option<&'static str>,
+}
+
+pub fn public_probe(endpoint: Endpoint) -> PublicProbe {
+    let (kind, method, path, media_type) = match endpoint.host {
+        "www.youtube.com" => (
+            "public_video_metadata",
+            "GET",
+            Some("/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DM7lc1UVf-VE&format=json"),
+            Some("application/json"),
+        ),
+        "i.ytimg.com" => (
+            "public_thumbnail",
+            "GET",
+            Some("/vi/M7lc1UVf-VE/default.jpg"),
+            Some("image/jpeg"),
+        ),
+        "discord.com" => (
+            "public_gateway_discovery",
+            "GET",
+            Some("/api/v10/gateway"),
+            Some("application/json"),
+        ),
+        "t.me" => ("public_link_head", "HEAD", Some("/telegram"), None),
+        "gateway.discord.gg" => ("websocket_session", "unsupported", None, None),
+        _ => ("authenticated_bot_api", "unsupported", None, None),
+    };
+    PublicProbe {
+        kind,
+        method,
+        path,
+        media_type,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExtendedCheck {
+    pub status: Status,
+    pub transport_verified: bool,
+    pub http_status: Option<u16>,
+    pub elapsed_ms: u64,
+}
+
+impl ExtendedCheck {
+    fn unavailable(status: Status) -> Self {
+        Self {
+            status,
+            transport_verified: false,
+            http_status: None,
+            elapsed_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExtendedReport {
+    pub public_probe: PublicProbe,
+    pub public_ipv4: ExtendedCheck,
+    pub public_ipv6: ExtendedCheck,
+    pub http3_ipv4: ExtendedCheck,
+    pub http3_ipv6: ExtendedCheck,
+}
+
+impl ExtendedReport {
+    fn public_passed(&self) -> bool {
+        self.public_probe.path.is_none()
+            || self.public_ipv4.status == Status::Ok
+            || self.public_ipv6.status == Status::Ok
+    }
+}
+
 // Only an installed system curl is used; no PATH or user-supplied executable.
 fn curl_path() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -380,9 +486,9 @@ fn classify_https(code: Option<i32>, output: &[u8], elapsed_ms: u64) -> HttpsChe
     check
 }
 
-fn https_probe(endpoint: Endpoint, addr: SocketAddr, budget: Duration) -> HttpsCheck {
+fn run_curl(args: Vec<String>, budget: Duration) -> (Option<i32>, Vec<u8>, u64) {
     let Some(path) = curl_path() else {
-        return HttpsCheck::unavailable(Status::ToolUnavailable);
+        return (Some(1), Vec::new(), 0);
     };
     let started = Instant::now();
     let mut command = Command::new(&path);
@@ -390,7 +496,7 @@ fn https_probe(endpoint: Endpoint, addr: SocketAddr, budget: Duration) -> HttpsC
         command.current_dir(directory);
     }
     command
-        .args(curl_args(endpoint, addr, budget))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -405,7 +511,7 @@ fn https_probe(endpoint: Endpoint, addr: SocketAddr, budget: Duration) -> HttpsC
         command.env_remove(variable);
     }
     let Ok(mut child) = command.spawn() else {
-        return HttpsCheck::unavailable(Status::ToolUnavailable);
+        return (Some(1), Vec::new(), 0);
     };
     let elapsed = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     loop {
@@ -413,11 +519,11 @@ fn https_probe(endpoint: Endpoint, addr: SocketAddr, budget: Duration) -> HttpsC
             Ok(Some(status)) => {
                 let mut output = Vec::new();
                 if let Some(stdout) = child.stdout.take() {
-                    if stdout.take(16).read_to_end(&mut output).is_err() {
-                        return classify_https(None, &[], elapsed());
+                    if stdout.take(512).read_to_end(&mut output).is_err() {
+                        return (None, Vec::new(), elapsed());
                     }
                 }
-                return classify_https(status.code(), &output, elapsed());
+                return (status.code(), output, elapsed());
             }
             Ok(None) if started.elapsed() < budget + Duration::from_millis(250) => {
                 thread::sleep(Duration::from_millis(10));
@@ -425,13 +531,126 @@ fn https_probe(endpoint: Endpoint, addr: SocketAddr, budget: Duration) -> HttpsC
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return classify_https(Some(28), &[], elapsed());
+                return (Some(28), Vec::new(), elapsed());
             }
         }
     }
 }
 
-fn probe_endpoint(endpoint: Endpoint, budget: Duration, https: bool) -> EndpointReport {
+fn https_probe(endpoint: Endpoint, addr: SocketAddr, budget: Duration) -> HttpsCheck {
+    let (code, output, elapsed) = run_curl(curl_args(endpoint, addr, budget), budget);
+    classify_https(code, &output, elapsed)
+}
+
+fn extended_args(
+    endpoint: Endpoint,
+    addr: SocketAddr,
+    budget: Duration,
+    public: Option<PublicProbe>,
+) -> Vec<String> {
+    let mut args = curl_args(endpoint, addr, budget);
+    let quic = public.is_none();
+    if quic {
+        let index = args.iter().position(|arg| arg == "--http1.1").unwrap();
+        args[index] = "--http3-only".into();
+    }
+    if let Some(probe) = public {
+        if probe.method == "GET" {
+            args.retain(|arg| arg != "--head");
+        }
+        *args.last_mut().unwrap() = format!(
+            "https://{}:{}{}",
+            endpoint.host,
+            endpoint.port,
+            probe.path.unwrap()
+        );
+    }
+    let index = args.iter().position(|arg| arg == "--write-out").unwrap();
+    args[index + 1] = "%{http_code}\n%{http_version}\n%{size_download}\n%{content_type}".into();
+    // Both known-size and streaming responses are time/rate limited. Older
+    // curl versions only enforce max-filesize when a size is known in advance.
+    let url = args.pop().unwrap();
+    args.extend([
+        "--max-filesize".into(),
+        "262144".into(),
+        "--limit-rate".into(),
+        "64K".into(),
+        url,
+    ]);
+    args
+}
+
+fn classify_extended(
+    code: Option<i32>,
+    output: &[u8],
+    elapsed_ms: u64,
+    public: Option<PublicProbe>,
+) -> ExtendedCheck {
+    let mut check = ExtendedCheck::unavailable(classify_https(code, &[], elapsed_ms).tls);
+    check.elapsed_ms = elapsed_ms;
+    if code != Some(0) {
+        check.status = match code {
+            Some(2 | 4) if public.is_none() => Status::Unsupported,
+            Some(96) if public.is_none() => Status::QuicUnavailable,
+            Some(63) => Status::ResponseLimit,
+            _ => check.status,
+        };
+        return check;
+    }
+    let Ok(output) = std::str::from_utf8(output) else {
+        return check;
+    };
+    let mut fields = output.splitn(4, '\n');
+    let (Some(status), Some(version), Some(size), Some(media)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return check;
+    };
+    let (Ok(status), Ok(size)) = (status.parse::<u16>(), size.parse::<u64>()) else {
+        return check;
+    };
+    if !(200..=599).contains(&status)
+        || if public.is_none() {
+            version != "3"
+        } else {
+            version != "1.1"
+        }
+    {
+        return check;
+    }
+    check.transport_verified = true;
+    check.http_status = Some(status);
+    // A verified HTTP/3 response proves this transport path, not app access.
+    // Public checks require the expected HTTP status and media type; no body
+    // is captured or parsed, so they are not an end-to-end function verdict.
+    check.status = if !(200..300).contains(&status) {
+        Status::HttpError
+    } else if public
+        .and_then(|probe| probe.media_type)
+        .is_some_and(|expected| {
+            size == 0
+                || size > 262144
+                || !media
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case(expected)
+        })
+    {
+        Status::UnexpectedResponse
+    } else {
+        Status::Ok
+    };
+    check
+}
+
+fn probe_endpoint(
+    endpoint: Endpoint,
+    budget: Duration,
+    https: bool,
+    extended: bool,
+) -> EndpointReport {
     let (system_resolution, addrs) = resolve(endpoint, budget);
     let family = |ipv6| {
         if system_resolution.status != Status::Ok {
@@ -457,6 +676,30 @@ fn probe_endpoint(endpoint: Endpoint, budget: Duration, https: bool) -> Endpoint
     };
     let https_ipv4 = probe(false);
     let https_ipv6 = probe(true);
+    let extended_report = extended.then(|| {
+        let public = public_probe(endpoint);
+        let probe = |ipv6, operation: Option<PublicProbe>| {
+            if operation.is_some_and(|p| p.path.is_none()) {
+                return ExtendedCheck::unavailable(Status::Unsupported);
+            }
+            if system_resolution.status != Status::Ok {
+                return ExtendedCheck::unavailable(Status::Skipped);
+            }
+            let Some(addr) = addrs.iter().find(|addr| addr.is_ipv6() == ipv6) else {
+                return ExtendedCheck::unavailable(Status::NoAddressForFamily);
+            };
+            let (code, output, elapsed) =
+                run_curl(extended_args(endpoint, *addr, budget, operation), budget);
+            classify_extended(code, &output, elapsed, operation)
+        };
+        ExtendedReport {
+            public_probe: public,
+            public_ipv4: probe(false, Some(public)),
+            public_ipv6: probe(true, Some(public)),
+            http3_ipv4: probe(false, None),
+            http3_ipv6: probe(true, None),
+        }
+    });
     EndpointReport {
         endpoint,
         system_resolution,
@@ -464,13 +707,20 @@ fn probe_endpoint(endpoint: Endpoint, budget: Duration, https: bool) -> Endpoint
         tcp_ipv6,
         https_ipv4,
         https_ipv6,
-        http_api: Check::skipped(Status::NotTested),
-        quic: Check::skipped(Status::NotTested),
-        user_function: Check::skipped(Status::NotTested),
+        http_api: (!extended).then(|| Check::skipped(Status::NotTested)),
+        quic: (!extended).then(|| Check::skipped(Status::NotTested)),
+        user_function: (!extended).then(|| Check::skipped(Status::NotTested)),
+        extended: extended_report,
     }
 }
 
-pub fn run(endpoints: &[Endpoint], budget: Duration, version: &'static str, https: bool) -> Report {
+pub fn run(
+    endpoints: &[Endpoint],
+    budget: Duration,
+    version: &'static str,
+    https: bool,
+    extended: bool,
+) -> Report {
     let started = Instant::now();
     let started_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -480,7 +730,7 @@ pub fn run(endpoints: &[Endpoint], budget: Duration, version: &'static str, http
     let endpoints: Vec<_> = endpoints
         .iter()
         .copied()
-        .map(|endpoint| probe_endpoint(endpoint, budget, https))
+        .map(|endpoint| probe_endpoint(endpoint, budget, https, extended))
         .collect();
     let all_endpoints_tcp_reachable = !endpoints.is_empty()
         && endpoints.iter().all(|e| {
@@ -493,10 +743,19 @@ pub fn run(endpoints: &[Endpoint], budget: Duration, version: &'static str, http
                 .iter()
                 .all(|e| e.https_ipv4.http_status.is_some() || e.https_ipv6.http_status.is_some())
     });
+    let all_supported_public_checks_passed = extended.then(|| {
+        !endpoints.is_empty()
+            && endpoints.iter().all(|endpoint| {
+                endpoint
+                    .extended
+                    .as_ref()
+                    .is_some_and(ExtendedReport::public_passed)
+            })
+    });
     Report {
-        schema_version: 2,
+        schema_version: if extended { 3 } else { 2 },
         version,
-        network_profile: if https { HTTPS_PROFILE } else { PROFILE },
+        network_profile: profile(https, extended),
         started_unix_ms,
         timeout_ms: budget.as_millis() as u64,
         elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
@@ -505,6 +764,7 @@ pub fn run(endpoints: &[Endpoint], budget: Duration, version: &'static str, http
         all_endpoints_tcp_reachable,
         all_endpoints_https_responded,
         https_enabled: https,
+        all_supported_public_checks_passed,
         service_functionality_verified: false,
         endpoints,
     }
@@ -554,6 +814,71 @@ mod tests {
         assert!(!https_enabled(None).unwrap());
         assert!(https_enabled(Some("on")).unwrap());
         assert!(https_enabled(Some("true")).is_err());
+    }
+
+    #[test]
+    fn extended_checks_require_opt_in_and_never_fallback() {
+        assert!(!extended_enabled(None, false).unwrap());
+        assert!(extended_enabled(Some("on"), false).is_err());
+        assert!(extended_enabled(Some("on"), true).unwrap());
+        let endpoint = endpoints("discord").unwrap()[0];
+        let addr = "8.8.8.8:443".parse().unwrap();
+        let budget = Duration::from_secs(1);
+        let public = public_probe(endpoint);
+        let args = extended_args(endpoint, addr, budget, Some(public));
+        assert!(args.contains(&"https://discord.com:443/api/v10/gateway".into()));
+        assert!(!args.contains(&"--head".into()));
+        assert!(args.contains(&"--max-filesize".into()));
+        assert!(args.contains(&"--limit-rate".into()));
+        let args = extended_args(endpoint, addr, budget, None);
+        assert!(args.contains(&"--http3-only".into()));
+        assert!(!args.contains(&"--http1.1".into()));
+        assert!(!args.contains(&"--http3".into()));
+        assert!(!args.contains(&"--location".into()));
+        assert!(args.contains(&"--head".into()));
+        assert_eq!(args[0], "--disable");
+        assert!(public_probe(endpoints("discord").unwrap()[1])
+            .path
+            .is_none());
+        assert!(public_probe(endpoints("telegram").unwrap()[1])
+            .path
+            .is_none());
+    }
+
+    #[test]
+    fn public_and_http3_results_do_not_overclaim() {
+        let public = Some(public_probe(endpoints("discord").unwrap()[0]));
+        let success = classify_extended(Some(0), b"200\n1.1\n10\napplication/json", 5, public);
+        assert_eq!(success.status, Status::Ok);
+        assert!(success.transport_verified);
+        assert_eq!(
+            classify_extended(Some(0), b"200\n1.1\n10\ntext/html", 5, public).status,
+            Status::UnexpectedResponse
+        );
+        assert_eq!(
+            classify_extended(Some(0), b"200\n1.1\n0\napplication/json", 5, public).status,
+            Status::UnexpectedResponse
+        );
+        assert_eq!(
+            classify_extended(Some(0), b"403\n1.1\n10\napplication/json", 5, public).status,
+            Status::HttpError
+        );
+        let quic = classify_extended(Some(0), b"403\n3\n0\ntext/html", 5, None);
+        assert!(quic.transport_verified);
+        assert_eq!(quic.status, Status::HttpError);
+        assert!(!classify_extended(Some(0), b"200\n1.1\n0\ntext/html", 5, None).transport_verified);
+        for (code, expected) in [
+            (4, Status::Unsupported),
+            (96, Status::QuicUnavailable),
+            (28, Status::Timeout),
+            (60, Status::CertificateError),
+            (63, Status::ResponseLimit),
+        ] {
+            let result = classify_extended(Some(code), b"", 5, None);
+            assert_eq!(result.status, expected);
+            assert!(!result.transport_verified);
+            assert_eq!(result.http_status, None);
+        }
     }
 
     #[test]

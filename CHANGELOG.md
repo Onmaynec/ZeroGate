@@ -1,5 +1,13 @@
 # История изменений
 
+## [Unreleased]
+
+- Opt-in bidirectional Observe for exact DNS/53 and UDP/443 scope, with separate directional and inbound protocol/TCP-prefix counters. Default outbound-only and direct Passthrough are unchanged.
+- Extended explicit service probe (schema 3): fixed public endpoint checks, independent HTTP/3-only results, no fallback, and conservative verification. Schema 2 remains the default.
+- Offline probe report comparison, synthetic TCP/UDP IPv4/IPv6 acceptance fixture, PowerShell 5.1/7 and pre-driver elevation regression checks.
+- Physical Windows 10/11 driver acceptance and controlled external endpoint tests remain unverified. No production-readiness or service-functionality claim.
+
+
 ## [0.3.0-alpha.15] — ETL Header Evidence & Research Reliability
 
 - Исправлена ошибка компиляции alpha.14 в json! schema verdict.

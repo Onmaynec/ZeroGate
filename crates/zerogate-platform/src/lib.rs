@@ -23,6 +23,13 @@ pub enum Mode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketDirection {
+    Outbound,
+    Inbound,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Received {
     Packet(usize),
     Timeout,
@@ -486,6 +493,11 @@ impl ProcessFlowTable {
 /// Буфер принадлежит движку; backend обязан вернуть фактическую длину.
 pub trait PacketBackend {
     fn receive(&mut self, buffer: &mut [u8]) -> Result<Received, BackendError>;
+    /// Direction of the last received NETWORK packet, from backend metadata.
+    /// Backends without trusted direction metadata must return Unknown.
+    fn packet_direction(&self) -> PacketDirection {
+        PacketDirection::Unknown
+    }
     /// В режиме passthrough отправляет только последний полученный пакет.
     fn forward(&mut self, packet: &[u8]) -> Result<(), BackendError>;
     /// Возвращает identity только если платформа однозначно сопоставила пакет потоку.

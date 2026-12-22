@@ -303,3 +303,80 @@ fn https_plan_does_not_launch_curl_or_access_network() {
         .unwrap();
     assert_eq!(x.status.code(), Some(2));
 }
+
+#[test]
+fn bidirectional_dns_plan_is_explicit_and_offline() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/dns-bidirectional-observe.toml");
+    let x = command()
+        .args(["config", "plan", "--config"])
+        .arg(path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&x.stdout).unwrap();
+    assert_eq!(v["driver_loaded"], false);
+    assert_eq!(v["bidirectional_observe"], true);
+    assert_eq!(v["capture_visibility"], "bidirectional_partial");
+    assert!(v["filter"].as_str().unwrap().contains("inbound and"));
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[test]
+fn non_elevated_run_fails_before_driver_file_access() {
+    let doctor = command().args(["doctor", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let elevated = v["is_elevated"].as_bool().expect("token elevation unknown");
+    if elevated {
+        // Hosted runners can be elevated; never launch a driver from CI.
+        return;
+    }
+    let result = command()
+        .args([
+            "run",
+            "--target",
+            "192.0.2.1",
+            "--port",
+            "53",
+            "--driver-dir",
+            "missing-driver-directory",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Run as administrator"));
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
+fn extended_probe_plan_is_offline_and_requires_https() {
+    let result = command()
+        .args(["probe", "plan", "--service", "all", "--extended", "on"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    let result = command()
+        .args([
+            "probe",
+            "plan",
+            "--service",
+            "all",
+            "--https",
+            "on",
+            "--extended",
+            "on",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(v["schema_version"], 3);
+    assert_eq!(v["network_profile"], "system-route-extended-v1");
+    assert_eq!(v["network_accessed"], false);
+    assert_eq!(v["http3"]["fallback"], false);
+    assert_eq!(v["public_checks"].as_array().unwrap().len(), 6);
+    assert_eq!(v["public_checks"][3]["method"], "unsupported");
+    assert_eq!(v["public_checks"][5]["method"], "unsupported");
+}

@@ -15,8 +15,8 @@ const HELP: &str = r#"ZeroGate — Advanced Connectivity Diagnostics (alpha)
   zerogate --version
   zerogate doctor [--driver-dir ПУТЬ] [--json]
   zerogate status [--json]
-  zerogate probe plan --service youtube|discord|telegram|all [--timeout-ms 100..5000] [--https on|off] [--json]
-  zerogate probe run --service youtube|discord|telegram|all [--timeout-ms 100..5000] [--https on|off] [--json]
+  zerogate probe plan --service youtube|discord|telegram|all [--timeout-ms 100..5000] [--https on|off] [--extended on|off] [--json]
+  zerogate probe run --service youtube|discord|telegram|all [--timeout-ms 100..5000] [--https on|off] [--extended on|off] [--json]
   zerogate config validate --config ФАЙЛ [--json]
   zerogate config plan --config ФАЙЛ [--strategy ФАЙЛ] [--json]
   zerogate strategy validate --strategy ФАЙЛ [--json]
@@ -218,29 +218,63 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             Ok(if os && verified { 0 } else { 5 })
         }
         "probe" if matches!(args.get(1).map(String::as_str), Some("plan" | "run")) => {
-            let o = Options::parse(&args[2..], &["--service", "--timeout-ms", "--https"])?;
+            let o = Options::parse(
+                &args[2..],
+                &["--service", "--timeout-ms", "--https", "--extended"],
+            )?;
             let service = o.required("--service")?;
             let endpoints = connectivity::endpoints(service).map_err(|e| CliError::new(2, e))?;
             let budget =
                 connectivity::timeout(o.get("--timeout-ms")).map_err(|e| CliError::new(2, e))?;
             let https =
                 connectivity::https_enabled(o.get("--https")).map_err(|e| CliError::new(2, e))?;
+            let extended = connectivity::extended_enabled(o.get("--extended"), https)
+                .map_err(|e| CliError::new(2, e))?;
             if args[1] == "plan" {
-                emit(
-                    o.json,
-                    json!({"schema_version":2,"version":VERSION,"network_profile":if https {connectivity::HTTPS_PROFILE} else {connectivity::PROFILE},"timeout_ms":budget.as_millis() as u64,"endpoints":endpoints,"checks":if https {vec!["system_resolution","tcp_ipv4","tcp_ipv6","https_ipv4","https_ipv6"]} else {vec!["system_resolution","tcp_ipv4","tcp_ipv6"]},"not_tested":if https {vec!["http_api","quic","user_function"]} else {vec!["tls","http_api","quic","user_function"]},"https_enabled":https,"network_accessed":false,"driver_loaded_by_probe":false}),
-                    || {
-                        println!("План без сетевых запросов:");
-                        for e in &endpoints {
-                            println!("{} {} {}:{}", e.service, e.component, e.host, e.port);
+                let mut plan = json!({"schema_version":if extended {3} else {2},"version":VERSION,"network_profile":connectivity::profile(https,extended),"timeout_ms":budget.as_millis() as u64,"endpoints":endpoints,"checks":if https {vec!["system_resolution","tcp_ipv4","tcp_ipv6","https_ipv4","https_ipv6"]} else {vec!["system_resolution","tcp_ipv4","tcp_ipv6"]},"not_tested":if https {vec!["http_api","quic","user_function"]} else {vec!["tls","http_api","quic","user_function"]},"https_enabled":https,"network_accessed":false,"driver_loaded_by_probe":false});
+                if extended {
+                    plan["checks"] = json!([
+                        "system_resolution",
+                        "tcp_ipv4",
+                        "tcp_ipv6",
+                        "https_ipv4",
+                        "https_ipv6",
+                        "public_ipv4",
+                        "public_ipv6",
+                        "http3_ipv4",
+                        "http3_ipv6"
+                    ]);
+                    plan["not_tested"] =
+                        json!(["authenticated_functions", "end_to_end_application"]);
+                    plan["public_checks"] = json!(endpoints
+                        .iter()
+                        .copied()
+                        .map(connectivity::public_probe)
+                        .collect::<Vec<_>>());
+                    plan["http3"] = json!({"method":"HEAD","path":"/","fallback":false});
+                }
+                emit(o.json, plan, || {
+                    println!("План без сетевых запросов:");
+                    for e in &endpoints {
+                        println!("{} {} {}:{}", e.service, e.component, e.host, e.port);
+                    }
+                    println!("Системный resolver и TCP IPv4/IPv6; HTTPS HEAD: {https}.");
+                    if extended {
+                        for endpoint in &endpoints {
+                            println!(
+                                "{}: {:?}",
+                                endpoint.host,
+                                connectivity::public_probe(*endpoint)
+                            );
                         }
-                        println!("Системный resolver и TCP IPv4/IPv6; HTTPS HEAD: {https}.");
+                        println!("HTTP/3 HEAD /: no TCP fallback. Authenticated functions are not tested.");
+                    } else {
                         println!("HTTP API, QUIC и функции сервисов не проверяются.");
-                    },
-                );
+                    }
+                });
                 return Ok(0);
             }
-            let report = connectivity::run(&endpoints, budget, VERSION, https);
+            let report = connectivity::run(&endpoints, budget, VERSION, https, extended);
             emit(o.json, json!(report), || {
                 for e in &report.endpoints {
                     println!(
@@ -264,11 +298,35 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                         );
                     }
                 }
-                println!("HTTP API, QUIC и функции сервисов не проверены.");
+                if extended {
+                    for e in &report.endpoints {
+                        if let Some(result) = &e.extended {
+                            println!(
+                                "{} {:?}: IPv4 {:?}/{:?}, IPv6 {:?}/{:?}; HTTP/3 IPv4 {:?}/{:?}, IPv6 {:?}/{:?}",
+                                e.endpoint.host,
+                                result.public_probe,
+                                result.public_ipv4.status,
+                                result.public_ipv4.http_status,
+                                result.public_ipv6.status,
+                                result.public_ipv6.http_status,
+                                result.http3_ipv4.status,
+                                result.http3_ipv4.http_status,
+                                result.http3_ipv6.status,
+                                result.http3_ipv6.http_status
+                            );
+                        }
+                    }
+                    println!(
+                        "These are endpoint observations, not proof of service functionality."
+                    );
+                } else {
+                    println!("HTTP API, QUIC и функции сервисов не проверены.");
+                }
             });
             Ok(
                 if report.all_endpoints_tcp_reachable
                     && report.all_endpoints_https_responded.unwrap_or(true)
+                    && report.all_supported_public_checks_passed.unwrap_or(true)
                 {
                     0
                 } else {
@@ -349,8 +407,9 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
             let live_allowed = strategy.as_ref().is_none_or(|s| s.live_allowed());
             emit(
                 o.json,
-                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"process_scope_enabled":process_scope_enabled,"process_flow_filter":process_flow_filter,"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence,"independent_source":if c.independent_evidence {Some("ip_helper_ipv4_tcp_snapshot")} else {None},"process_socket_filter":process_socket_filter,"application_targets":application_targets,"unknown_process_policy":"direct","driver_loaded":false}),
+                json!({"schema_version":1,"filter":filter,"targets":targets,"mode":c.mode,"strategy":strategy,"operation":operation,"live_allowed":live_allowed,"tcp_reassembly":c.tcp_reassembly,"capture_visibility":c.capture_visibility(),"bidirectional_observe":c.bidirectional_observe,"process_scope_enabled":process_scope_enabled,"process_flow_filter":process_flow_filter,"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence,"independent_source":if c.independent_evidence {Some("ip_helper_ipv4_tcp_snapshot")} else {None},"process_socket_filter":process_socket_filter,"application_targets":application_targets,"unknown_process_policy":"direct","driver_loaded":false}),
                 || {
+                    println!("Capture visibility: {}", c.capture_visibility());
                     if c.independent_evidence {
                         println!("Independent evidence: IP Helper IPv4 TCP (diagnostic only)");
                     }
@@ -448,6 +507,12 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                     "Живой перехват доступен только на Windows x64",
                 ));
             }
+            if !zerogate_windivert::is_elevated().map_err(|e| CliError::new(5, e.to_string()))? {
+                return Err(CliError::new(
+                    5,
+                    "WinDivert requires an elevated terminal (Run as administrator)",
+                ));
+            }
             zerogate_windivert::verify_driver_dir(&dir)
                 .map_err(|e| CliError::new(5, e.to_string()))?;
             eprintln!(
@@ -460,7 +525,7 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                 zerogate_windivert::run(&c, &dir).map_err(|e| CliError::new(10, e.to_string()))?;
             emit(
                 o.json,
-                json!({"schema_version":1,"version":VERSION,"mode":c.mode,"research_profile":{"seconds":c.seconds,"target_count":c.targets().count(),"application_count":c.applications.len(),"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence},"status":"stopped","strategy":strategy.as_ref().map(|s|&s.id),"stats":s}),
+                json!({"schema_version":1,"version":VERSION,"mode":c.mode,"research_profile":{"seconds":c.seconds,"target_count":c.targets().count(),"application_count":c.applications.len(),"capture_visibility":c.capture_visibility(),"socket_evidence":c.socket_evidence,"independent_evidence":c.independent_evidence},"status":"stopped","strategy":strategy.as_ref().map(|s|&s.id),"stats":s}),
                 || {
                     println!("Перехват остановлен. Пакеты: {}; байты: {}; отправлено: {}; разобрано: {}; не разобрано: {}; активные потоки: {}; лимит потоков: {}",s.packets,s.bytes,s.forwarded,s.parsed,s.unparsed,s.active_flows,s.flow_limit_hits);
                     println!("HTTP: {}; TLS ClientHello: {}; DNS: запросы {}, ответы {}, ошибки {}, truncated {}; QUIC: кандидаты {}, Initial {}, 0-RTT {}, Handshake {}, Retry {}, VN {}; вне области: {}; остановка: {:?}",s.protocols.http_requests,s.protocols.tls_client_hellos,s.protocols.dns_queries,s.protocols.dns_responses,s.protocols.dns_errors,s.protocols.dns_truncated,s.protocols.quic_candidates,s.protocols.quic_initial,s.protocols.quic_zero_rtt,s.protocols.quic_handshake,s.protocols.quic_retry,s.protocols.quic_version_negotiation,s.out_of_scope,s.stop_reason);
@@ -475,6 +540,27 @@ fn execute(args: &[String]) -> Result<u8, CliError> {
                         s.app_scope_excluded,
                         s.app_scope_unknown
                     );
+                    println!(
+                        "Capture visibility: {}; protocol counters above are outbound-only.",
+                        c.capture_visibility()
+                    );
+                    if let Some(d) = &s.directional {
+                        println!(
+                            "Captured: outbound {}; inbound {}; unknown direction {}; inbound DNS queries {}; responses {}; QUIC candidates {}",
+                            d.outbound_packets,
+                            d.inbound_packets,
+                            d.unknown_direction_packets,
+                            d.inbound_protocols.dns_queries,
+                            d.inbound_protocols.dns_responses,
+                            d.inbound_protocols.quic_candidates
+                        );
+                        if let Some(r) = &d.inbound_reassembly {
+                            println!(
+                                "Inbound DNS/TCP: queries {}; responses {}; malformed {}; partial FIN {}",
+                                r.dns_tcp_queries, r.dns_tcp_responses, r.dns_tcp_malformed, r.dns_tcp_partial_fin
+                            );
+                        }
+                    }
                     if let Some(r) = &s.reassembly {
                         println!(
                             "TCP-префиксы: HTTP {}; TLS {}; конфликты {}; лимит потоков {}",
